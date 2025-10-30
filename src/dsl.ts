@@ -1,0 +1,522 @@
+import type { Action, MessageType, MentalCondition } from "./types";
+export type Truth = "T" | "F" | "U";
+export type S = string | number | S[]; // S-expression AST
+
+export function parseSExpr(src: string): S[] {
+  // very small S-expression parser: symbols, numbers, "strings", parentheses
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+    if (/\s/.test(c)) {
+      i++;
+      continue;
+    }
+    if (c === ";") {
+      // comment till end of line
+      while (i < src.length && src[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "(" || c === ")") {
+      tokens.push(c);
+      i++;
+      continue;
+    }
+    if (c === '"') {
+      i++;
+      let buf = "";
+      while (i < src.length && src[i] !== '"') {
+        if (src[i] === "\\" && i + 1 < src.length) {
+          buf += src[i + 1];
+          i += 2;
+        } else {
+          buf += src[i++];
+        }
+      }
+      if (src[i] !== '"') throw new Error("unterminated string");
+      i++;
+      tokens.push(`"${buf}"`);
+      continue;
+    }
+    // symbol/number
+    let j = i;
+    while (j < src.length && !/\s|\(|\)/.test(src[j])) j++;
+    tokens.push(src.slice(i, j));
+    i = j;
+  }
+  let p = 0;
+  function read(): S {
+    if (tokens[p] === "(") {
+      p++;
+      const arr: S[] = [];
+      while (tokens[p] !== ")") {
+        if (p >= tokens.length) throw new Error("missing )");
+        arr.push(read());
+      }
+      p++;
+      return arr;
+    }
+    const t = tokens[p++];
+    if (!t) throw new Error("unexpected EOF");
+    if (t.startsWith('"')) return t.slice(1, -1);
+    if (/^-?\d+$/.test(t)) return Number(t);
+    return t; // symbol
+  }
+  const out: S[] = [];
+  while (p < tokens.length) out.push(read());
+  return out;
+}
+
+/* === Runtime domain types (import these from your lib if you split files) === */
+export interface CompiledProgram {
+  timegrainMs: number;
+  capabilityDefs: { name: string; precond?: MentalCondition }[];
+  initialBeliefs: string[];
+  rules: DslCommitRuleSpec[];
+}
+
+export interface DslCommitRuleSpec {
+  msgcond: S;
+  mntlcond: MentalCondition;
+  effects: { agent: string; action: Action }[];
+}
+
+/* =========================
+   Compile DSL → runtime spec
+   ========================= */
+export class ProgramCompiler {
+  constructor(private selfId: string) {}
+
+  compile(text: string): CompiledProgram {
+    const sexprs = parseSExpr(text);
+    let timegrainMs = 500;
+    const capabilityDefs: { name: string; precond?: MentalCondition }[] = [];
+    const initialBeliefs: string[] = [];
+    const rules: DslCommitRuleSpec[] = [];
+
+    for (const form of sexprs) {
+      if (!Array.isArray(form)) continue;
+      const head = String(form[0]).toUpperCase();
+      if (head === "TIMEGRAIN" || head === "TIMEGRAIN:=") {
+        // Allow: (timegrain := 500)  OR  timegrain := 500
+        timegrainMs = Number(
+          Array.isArray(form[2]) ? form[2][0] : (form[2] ?? form[1])
+        );
+      } else if (head === "CAPABILITIES" || head === "CAPABILITIES:=") {
+        const items = (form.slice(1).flat() as S[]).filter((x) =>
+          Array.isArray(x)
+        ) as S[];
+        for (const it of items) {
+          // ( <DO name> <mntlcond|true> )
+          const [maybeDO, name, pre] = it as S[];
+          const isDO =
+            String(maybeDO).toUpperCase() === "DO" ||
+            String(maybeDO).startsWith("DO");
+          const capName = isDO ? String(name) : String(maybeDO);
+          const precond = this.parseMntlCond(isDO ? pre : name);
+          capabilityDefs.push({
+            name: capName,
+            precond: this.normalizeTRUE(precond)
+          });
+        }
+      } else if (
+        head === "INITIAL" &&
+        String(form[1]).toUpperCase() === "BELIEFS"
+      ) {
+        const facts = form.slice(2) as S[];
+        for (const f of facts) {
+          if (Array.isArray(f)) initialBeliefs.push(this.flattenText(f));
+          else initialBeliefs.push(String(f));
+        }
+      } else if (
+        head === "COMMITMENT" &&
+        String(form[1]).toUpperCase() === "RULES"
+      ) {
+        // list of (COMMIT msgcond mntlcond (agent action) ...)
+        const rs = form.slice(2) as S[];
+        for (const r of rs) rules.push(this.parseCommitRule(r as S));
+      } else if (head === "COMMIT") {
+        rules.push(this.parseCommitRule(form as S));
+      }
+    }
+
+    return { timegrainMs, capabilityDefs, initialBeliefs, rules };
+  }
+
+  private parseCommitRule(form: S): DslCommitRuleSpec {
+    if (!Array.isArray(form) || String(form[0]).toUpperCase() !== "COMMIT")
+      throw new Error("bad rule");
+    const msgcond = form[1] as S;
+    const mntlcond = this.parseMntlCond(form[2] as S);
+    const effects: { agent: string; action: Action }[] = [];
+    const pairs = (form.slice(3) as S[]).filter((x) => Array.isArray(x)) as S[];
+    for (const p of pairs) {
+      const [agent, action] = p as S[];
+      effects.push({
+        agent: this.resolveAgent(agent),
+        action: this.parseAction(action)
+      });
+    }
+    return { msgcond, mntlcond: this.normalizeTRUE(mntlcond), effects };
+  }
+
+  private parseMntlCond(s: S): MentalCondition {
+    if (s === undefined || s === null) return { kind: "TRUE" };
+    if (!Array.isArray(s)) {
+      const u = String(s).toUpperCase();
+      if (u === "TRUE" || u === "T") return { kind: "TRUE" };
+      // Treat any bare string as B("...")
+      return { kind: "B", queryText: String(s) };
+    }
+    const head = String(s[0]).toUpperCase();
+    if (head === "B") {
+      return { kind: "B", queryText: this.flattenText(s[1]) };
+    }
+    if (head === "CMT") {
+      const ag = this.resolveAgent(s[1]);
+      const action = this.parseAction((s as S[])[2]);
+      return { kind: "CMT", action: actionWithTo(action, ag) };
+    }
+    if (head === "AND") {
+      return {
+        kind: "AND",
+        children: (s.slice(1) as S[]).map((x) => this.parseMntlCond(x))
+      };
+    }
+    if (head === "OR") {
+      return {
+        kind: "OR",
+        children: (s.slice(1) as S[]).map((x) => this.parseMntlCond(x))
+      };
+    }
+    if (head === "NOT") {
+      return { kind: "NOT", child: this.parseMntlCond(s[1] as S) };
+    }
+    // default: B of flattened string
+    return { kind: "B", queryText: this.flattenText(s) };
+  }
+
+  private parseAction(s: S): Action {
+    if (!Array.isArray(s)) throw new Error("action must be list");
+    const tag = String(s[0]).toUpperCase();
+    switch (tag) {
+      case "INFORM": {
+        const [, t, to, text] = s as S[];
+        return {
+          kind: "INFORM",
+          to: this.resolveAgent(to),
+          factText: this.flattenText(text),
+          t: this.resolveTime(t)
+        };
+      }
+      case "REQUEST": {
+        const [, t, to, inner] = s as S[];
+        return {
+          kind: "REQUEST",
+          to: this.resolveAgent(to),
+          action: this.parseAction(inner),
+          t: this.resolveTime(t)
+        };
+      }
+      case "UNREQUEST": {
+        const [, t, to, inner] = s as S[];
+        return {
+          kind: "UNREQUEST",
+          to: this.resolveAgent(to),
+          action: this.parseAction(inner),
+          t: this.resolveTime(t)
+        };
+      }
+      case "REFRAIN": {
+        const [, inner] = s as S[];
+        return { kind: "REFRAIN", action: this.parseAction(inner) };
+      }
+      case "DO": {
+        const [, t, name, ...rest] = s as S[];
+        return {
+          kind: "DO",
+          name: String(name),
+          args: this.parseKv(rest as S[]),
+          t: this.resolveTime(t)
+        };
+      }
+      case "IF": {
+        const [, cond, inner] = s as S[];
+        return {
+          kind: "IF",
+          cond: this.parseMntlCond(cond),
+          action: this.parseAction(inner)
+        };
+      }
+      default:
+        throw new Error(`unknown action: ${tag}`);
+    }
+  }
+
+  private parseKv(items: S[]): any {
+    // (:key val :key2 val2 ...)
+    const out: any = {};
+    for (let i = 0; i < items.length; i += 2) {
+      const k = String(items[i]);
+      if (!k.startsWith(":")) throw new Error("kv args must be :key value");
+      const v = items[i + 1];
+      out[k.slice(1)] = Array.isArray(v)
+        ? this.flattenText(v)
+        : typeof v === "number"
+          ? v
+          : String(v);
+    }
+    return out;
+  }
+
+  private resolveTime(t: S): number | undefined {
+    if (t === undefined) return undefined;
+    if (typeof t === "number") return t;
+    const s = String(t);
+    if (s === "now") return undefined; // filled at instantiation time
+    if (/^\d+$/.test(s)) return Number(s);
+    return undefined;
+  }
+
+  private resolveAgent(a: S): string {
+    if (Array.isArray(a)) return this.flattenText(a);
+    const s = String(a);
+    if (s === "myself") return this.selfId;
+    return s;
+  }
+
+  private flattenText(s: S): string {
+    if (Array.isArray(s)) return s.map((x) => this.flattenText(x)).join(" ");
+    return String(s);
+  }
+
+  private normalizeTRUE(m: MentalCondition | undefined): MentalCondition {
+    return m ?? { kind: "TRUE" };
+  }
+}
+
+/* =========================
+   Runtime glue: a rule you can install
+   ========================= */
+
+export interface RuleContext {
+  inbox: RuntimeMessage[];
+  beliefs: any[];
+  now: number;
+} // keep minimal
+export interface RuntimeMessage {
+  id: number;
+  type: MessageType;
+  src: string;
+  dst: string;
+  sentAt: number;
+  conversationId: string;
+  content: any;
+}
+
+export abstract class CommitRule {
+  abstract evaluate(agent: any, ctx: RuleContext): Promise<Action[]>;
+}
+
+export class DslCommitRule extends CommitRule {
+  constructor(private spec: DslCommitRuleSpec) {
+    super();
+  }
+
+  async evaluate(
+    agent: { evalMental: (m: MentalCondition) => Promise<Truth> },
+    ctx: RuleContext
+  ): Promise<Action[]> {
+    const envs = this.matchMsgCond(this.spec.msgcond, ctx.inbox);
+    const out: Action[] = [];
+    for (const env of envs) {
+      const ok = await agent.evalMental(
+        this.substCond(this.spec.mntlcond, env)
+      );
+      if (ok === "T") {
+        for (const eff of this.spec.effects) {
+          const action = this.substAction(eff.action, env, ctx.now);
+          out.push(action);
+        }
+      }
+    }
+    return out;
+  }
+
+  /* ---------- message condition matching (very small) ---------- */
+  private matchMsgCond(
+    cond: S,
+    inbox: RuntimeMessage[]
+  ): Record<string, string>[] {
+    const head = Array.isArray(cond) ? String(cond[0]).toUpperCase() : "B";
+    if (!Array.isArray(cond)) return [{}];
+    if (head === "AND") {
+      return cond
+        .slice(1)
+        .reduce(
+          (acc, c) => this.bindAnd(acc, this.matchMsgCond(c as S, inbox)),
+          [{} as Record<string, string>]
+        );
+    }
+    if (head === "OR") {
+      return cond.slice(1).flatMap((c) => this.matchMsgCond(c as S, inbox));
+    }
+    if (head === "NOT") {
+      const m = this.matchMsgCond(cond[1] as S, inbox);
+      return m.length === 0 ? [{}] : [];
+    }
+    // pattern: (<from> INFORM <text>) | (<from> REQUEST <action>) | (<from> UNREQUEST <action>)
+    return inbox.flatMap((msg) => {
+      const env = this.tryMatchMsgPattern(cond, msg);
+      return env ? [env] : [];
+    });
+  }
+
+  private tryMatchMsgPattern(
+    pat: S,
+    msg: RuntimeMessage
+  ): Record<string, string> | null {
+    if (!Array.isArray(pat) || pat.length < 3) return null;
+    const from = String(pat[0]);
+    const type = String(pat[1]).toUpperCase();
+    if (type !== msg.type) return null;
+    const env: Record<string, string> = {};
+    if (from.startsWith("?")) env[from] = msg.src;
+    else if (from !== msg.src) return null;
+
+    if (type === "INFORM") {
+      const text = this.flatten(pat[2]);
+      if (text.startsWith("?"))
+        env[text] = String(msg.content.factText ?? msg.content);
+      else if (text !== String(msg.content.factText ?? msg.content))
+        return null;
+      return env;
+    } else {
+      // REQUEST/UNREQUEST: we won’t unify inner actions here to stay tiny; bind whole action as text
+      const key = String(pat[2]);
+      if (key.startsWith("?")) env[key] = JSON.stringify(msg.content);
+      return env;
+    }
+  }
+
+  private bindAnd(
+    a: Record<string, string>[],
+    b: Record<string, string>[]
+  ): Record<string, string>[] {
+    const out: Record<string, string>[] = [];
+    for (const ea of a)
+      for (const eb of b) {
+        const ok = Object.keys(ea).every((k) => !(k in eb) || eb[k] === ea[k]);
+        if (ok) out.push({ ...ea, ...eb });
+      }
+    return out;
+  }
+
+  /* ---------- substitution helpers ---------- */
+  private substCond(
+    c: MentalCondition,
+    env: Record<string, string>
+  ): MentalCondition {
+    switch (c.kind) {
+      case "B":
+        return {
+          kind: "B",
+          queryText: this.substStr(c.queryText, env),
+          aboutTime: c.aboutTime
+        };
+      case "CMT":
+        return { kind: "CMT", action: this.substAction(c.action, env) };
+      case "AND":
+        return {
+          kind: "AND",
+          children: c.children.map((x) => this.substCond(x, env))
+        };
+      case "OR":
+        return {
+          kind: "OR",
+          children: c.children.map((x) => this.substCond(x, env))
+        };
+      case "NOT":
+        return { kind: "NOT", child: this.substCond(c.child, env) };
+      case "TRUE":
+        return c;
+    }
+  }
+
+  private substAction(
+    a: Action,
+    env: Record<string, string>,
+    now?: number
+  ): Action {
+    switch (a.kind) {
+      case "INFORM":
+        return {
+          kind: "INFORM",
+          to: this.substStr(a.to, env),
+          factText: this.substStr(a.factText, env),
+          t: a.t ?? now
+        };
+      case "REQUEST":
+        return {
+          kind: "REQUEST",
+          to: this.substStr(a.to, env),
+          action: this.substAction(a.action, env, now),
+          t: a.t ?? now
+        };
+      case "UNREQUEST":
+        return {
+          kind: "UNREQUEST",
+          to: this.substStr(a.to, env),
+          action: this.substAction(a.action, env, now),
+          t: a.t ?? now
+        };
+      case "DO":
+        return {
+          kind: "DO",
+          name: a.name,
+          args: this.substObj(a.args, env),
+          t: a.t ?? now
+        };
+      case "REFRAIN":
+        return {
+          kind: "REFRAIN",
+          action: this.substAction(a.action, env, now),
+          t: a.t ?? now
+        };
+      case "IF":
+        return {
+          kind: "IF",
+          cond: this.substCond(a.cond, env),
+          action: this.substAction(a.action, env, now),
+          t: a.t ?? now
+        };
+    }
+  }
+
+  private substStr(s: string, env: Record<string, string>): string {
+    return s.replace(/\?[A-Za-z0-9_]+/g, (v) => env[v] ?? v);
+  }
+  private substObj(o: any, env: Record<string, string>): any {
+    if (!o || typeof o !== "object") return o;
+    const out: any = Array.isArray(o) ? [] : {};
+    for (const k of Object.keys(o)) {
+      const v = (o as any)[k];
+      if (typeof v === "string") out[k] = this.substStr(v, env);
+      else out[k] = v;
+    }
+    return out;
+  }
+  private flatten(x: S): string {
+    return Array.isArray(x)
+      ? x.map((y) => this.flatten(y)).join(" ")
+      : String(x);
+  }
+}
+
+function actionWithTo(a: Action, to: string): Action {
+  if (a.kind === "INFORM" || a.kind === "REQUEST" || a.kind === "UNREQUEST")
+    return { ...a, to };
+  if (a.kind === "IF") return { ...a, action: actionWithTo(a.action, to) };
+  if (a.kind === "REFRAIN") return { ...a, action: actionWithTo(a.action, to) };
+  return a;
+}

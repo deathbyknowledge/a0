@@ -1,0 +1,26 @@
+{
+  "compatibility_date": "2025-03-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      {
+        "class_name": "RuntimeDO",
+        "name": "RUNTIME"
+      }
+    ]
+  },
+  "r2_buckets": [
+    {
+      "binding": "FS",
+      "bucket_name": "runtime-bucket"
+    }
+  ],
+  "main": "src/index.ts",
+  "migrations": [
+    {
+      "new_sqlite_classes": ["RuntimeDO"],
+      "tag": "v1"
+    }
+  ],
+  "name": "agentos"
+}
