@@ -21,7 +21,6 @@ describe('dsl', () => {
     `;
     const pc = new ProgramCompiler('assistant');
     const spec = pc.compile(prog);
-    console.log(JSON.stringify(spec, null, 2));
     expect(spec.timegrainMs).toBe(250);
     expect(spec.capabilityDefs[0].name).toBe('respond');
     expect(spec.rules.length).toBe(1);

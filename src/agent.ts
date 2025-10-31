@@ -54,7 +54,7 @@ export class Agent {
         const dueAt = typeof (a as any).t === "number" ? (a as any).t : now;
         const c: Commitment = {
           id: crypto.randomUUID(),
-          toAgentId: targetAgentFor(a, this.id),
+          toAgentId: this.id,
           payload: a,
           actionHash: actionHash(a),
           dueAt,
@@ -176,18 +176,5 @@ export class Agent {
       case "REFRAIN":
         return; // inert at execution
     }
-  }
-}
-
-function targetAgentFor(a: Action, self: string): string {
-  switch (a.kind) {
-    case "INFORM":
-      return a.to;
-    case "REQUEST":
-      return a.to;
-    case "UNREQUEST":
-      return a.to;
-    default:
-      return self;
   }
 }

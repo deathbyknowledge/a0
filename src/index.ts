@@ -52,12 +52,14 @@ export default {
 
     // POST /api/chat { conversationId, userId, text }
     if (req.method === "POST" && url.pathname === "/api/chat") {
-      const { conversationId, userId, text } = await req.json<any>();
-      const id = env.RUNTIME.idFromName(conversationId);
+      const { conversationId, userId, text, agentId } = await req.json<any>();
+      const conv = conversationId ?? "default";
+      const id = env.RUNTIME.idFromName(conv);
       const stub = env.RUNTIME.get(id);
       const res = await stub.fetch("http://do/enqueue", {
         method: "POST",
-        body: JSON.stringify({ conversationId, userId, text })
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: conv, userId, text, agentId })
       });
       return res;
     }
@@ -72,11 +74,23 @@ export default {
       );
     }
 
-    if (req.method === "POST" && url.pathname === "/api/program") {
-      const { text } = await req.json<any>();
-      const id = env.RUNTIME.idFromName("default");
+    if (req.method === "GET" && url.pathname === "/api/agents") {
+      const conversationId = url.searchParams.get("conversation") ?? "default";
+      const id = env.RUNTIME.idFromName(conversationId);
       const stub = env.RUNTIME.get(id);
-      return stub.fetch("http://do/program", { method: "POST", body: text });
+      return stub.fetch("http://do/agents");
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/program") {
+      const { agentId, text, conversationId } = await req.json<any>();
+      const conv = conversationId ?? "default";
+      const id = env.RUNTIME.idFromName(conv);
+      const stub = env.RUNTIME.get(id);
+      return stub.fetch("http://do/program", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agentId, text }),
+      });
     }
 
     return new Response("Not found", { status: 404 });

@@ -95,6 +95,7 @@ export interface Belief {
   confidence?: number;
   current: boolean;
   source?: string;
+  agentId: string;
 }
 
 export type CommitmentStatus = "pending" | "executed" | "canceled" | "failed";

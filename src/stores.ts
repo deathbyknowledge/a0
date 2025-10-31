@@ -16,13 +16,14 @@ export class BeliefStore {
   private beliefs: Belief[] = [];
   constructor(
     private oracle: LlmBeliefOracle,
+    private agentId: string,
     private sql?: SqlStorage
   ) {}
 
   async addGullibleFromInform(msg: Message): Promise<Belief> {
     if (msg.type !== "INFORM") throw new Error("not INFORM");
     const c = msg.content as InformContent;
-    const b: Belief = {
+    const belief: Belief = {
       id: crypto.randomUUID(),
       text: c.factText,
       aboutTime: c.factAboutTime,
@@ -31,37 +32,58 @@ export class BeliefStore {
       confidence: 1,
       current: true,
       source: `msg:${msg.id}`,
+      agentId: this.agentId,
     };
-    // TODO: For demo we skip contradiction checks. Plug oracle.contradicts here.
+
+    const current = this.allCurrent();
+    for (const existing of current) {
+      const verdict = await this.oracle.contradicts(belief, existing);
+      if (verdict.verdict === "T") {
+        this.markBeliefAsNotCurrent(existing.id);
+      }
+    }
+
     if (this.sql) {
       this.sql.exec(
-        `INSERT INTO beliefs (id, text, aboutTime, assertedAt, polarity, confidence, current, source)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
+        `INSERT INTO beliefs (id, agentId, text, aboutTime, assertedAt, polarity, confidence, current, source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
         ...[
-          b.id,
-          b.text,
-          b.aboutTime ?? null,
-          b.assertedAt,
-          b.polarity ?? null,
-          b.confidence ?? null,
-          b.source ?? null,
+          belief.id,
+          this.agentId,
+          belief.text,
+          belief.aboutTime ?? null,
+          belief.assertedAt,
+          belief.polarity ?? null,
+          belief.confidence ?? null,
+          belief.source ?? null,
         ]
       );
     } else {
-      this.beliefs.push(b);
+      this.beliefs.push(belief);
     }
-    return b;
+    return belief;
   }
 
-  // B(query) with LLM — currently unimplemented so rules below avoid B(…)
   async B(queryText: string, aboutTime?: number): Promise<Truth> {
+    const workingSet = this.allCurrent();
+    const verdict = await this.oracle.entailedBy(
+      { text: queryText, aboutTime },
+      workingSet
+    );
+    if (verdict.verdict === "T" || verdict.verdict === "F") {
+      return verdict.verdict;
+    }
+    return this.fallbackTruth(queryText, aboutTime);
+  }
+
+  private fallbackTruth(queryText: string, aboutTime?: number): Truth {
     if (this.sql) {
-      const args: any[] = [`%${queryText.toLowerCase()}%`];
+      const args: any[] = [this.agentId, `%${queryText.toLowerCase()}%`];
       const timeClause = aboutTime != null ? " AND aboutTime = ?" : "";
       if (aboutTime != null) args.push(aboutTime);
       const row = this.sql
         .exec(
-          `SELECT 1 FROM beliefs WHERE current = 1
+          `SELECT 1 FROM beliefs WHERE agentId = ? AND current = 1
          AND LOWER(text) LIKE ?${timeClause} LIMIT 1`,
           ...args
         )
@@ -79,7 +101,10 @@ export class BeliefStore {
   allCurrent(): Belief[] {
     if (this.sql) {
       const rows = this.sql
-        .exec(`SELECT * FROM beliefs WHERE current = 1 ORDER BY assertedAt ASC`)
+        .exec(
+          `SELECT * FROM beliefs WHERE agentId = ? AND current = 1 ORDER BY assertedAt ASC`,
+          this.agentId
+        )
         .toArray() as any[];
       return rows.map((r) => ({
         id: r.id,
@@ -90,35 +115,56 @@ export class BeliefStore {
         confidence: r.confidence ?? undefined,
         current: Boolean(r.current),
         source: r.source ?? undefined,
+        agentId: r.agentId,
       }));
     }
     return this.beliefs.filter((b) => b.current);
+  }
+
+  private markBeliefAsNotCurrent(id: string): void {
+    if (this.sql) {
+      this.sql.exec(
+        `UPDATE beliefs SET current = 0 WHERE id = ? AND agentId = ?`,
+        ...[id, this.agentId]
+      );
+    } else {
+      const target = this.beliefs.find((x) => x.id === id);
+      if (target) target.current = false;
+    }
   }
 }
 
 export class CommitmentLedger {
   private list: Commitment[] = [];
-  constructor(private sql?: SqlStorage) {}
+  constructor(private sql?: SqlStorage, private scopeAgentId?: string) {}
 
   all(): Commitment[] {
-    if (this.sql) return this.fetchAll();
-    return this.list.slice();
+    if (this.sql) return this.fetchWhere("");
+    return this.list.filter((c) => this.matchesScope(c));
   }
 
   pending(): Commitment[] {
     if (this.sql) return this.fetchWhere(`status = 'pending'`);
-    return this.list.filter((c) => c.status === "pending");
+    return this.list.filter(
+      (c) => this.matchesScope(c) && c.status === "pending"
+    );
   }
 
   byHash(hash: string): Commitment[] {
     if (this.sql)
-      return this.fetchWhere(`actionHash = ? AND status = 'pending'`, [hash]);
+      return this.fetchWhere(`status = 'pending' AND actionHash = ?`, [hash]);
     return this.list.filter(
-      (c) => c.actionHash === hash && c.status === "pending"
+      (c) =>
+        this.matchesScope(c) &&
+        c.actionHash === hash &&
+        c.status === "pending"
     );
   }
 
   add(c: Commitment): void {
+    if (this.scopeAgentId) {
+      c.toAgentId = this.scopeAgentId;
+    }
     const isRefrain = c.payload.kind === "REFRAIN";
     const conflicts = this.byHash(c.actionHash).filter((x) => x.id !== c.id);
     if (isRefrain && conflicts.some((x) => x.payload.kind !== "REFRAIN")) {
@@ -143,24 +189,32 @@ export class CommitmentLedger {
         ]
       );
     } else {
-      this.list.push(c);
+      this.list.push({ ...c });
     }
   }
 
   cancelByHash(hash: string): number {
     if (this.sql) {
+      const [clause, params] = this.applyScope(
+        `actionHash = ? AND status = 'pending'`,
+        [hash]
+      );
       const rows = this.sql
         .exec(
           `UPDATE commitments SET status = 'canceled', updatedAt = ?
-           WHERE actionHash = ? AND status = 'pending' RETURNING id`,
-          ...[nowSec(), hash]
+           WHERE ${clause} RETURNING id`,
+          ...[nowSec(), ...params]
         )
         .toArray();
       return rows.length;
     }
     let n = 0;
     for (const c of this.list) {
-      if (c.actionHash === hash && c.status === "pending") {
+      if (
+        this.matchesScope(c) &&
+        c.actionHash === hash &&
+        c.status === "pending"
+      ) {
         c.status = "canceled";
         c.updatedAt = nowSec();
         n++;
@@ -171,12 +225,15 @@ export class CommitmentLedger {
 
   updateStatus(id: string, status: Commitment["status"], now: number): void {
     if (this.sql) {
+      const [clause, params] = this.applyScope(`id = ?`, [id]);
       this.sql.exec(
-        `UPDATE commitments SET status = ?, updatedAt = ? WHERE id = ?`,
-        ...[status, now, id]
+        `UPDATE commitments SET status = ?, updatedAt = ? WHERE ${clause}`,
+        ...[status, now, ...params]
       );
     } else {
-      const c = this.list.find((x) => x.id === id);
+      const c = this.list.find(
+        (x) => this.matchesScope(x) && x.id === id
+      );
       if (c) {
         c.status = status;
         c.updatedAt = now;
@@ -187,39 +244,60 @@ export class CommitmentLedger {
   due(now: number): Commitment[] {
     if (this.sql)
       return this.fetchWhere(`status = 'pending' AND dueAt <= ?`, [now]);
-    return this.list.filter((c) => c.status === "pending" && c.dueAt <= now);
+    return this.list.filter(
+      (c) =>
+        this.matchesScope(c) &&
+        c.status === "pending" &&
+        c.dueAt <= now
+    );
   }
 
   nextDueAt(): number | undefined {
     if (this.sql) {
+      const [clause, params] = this.applyScope(`status = 'pending'`);
+      const whereSql = clause.trim().length ? `WHERE ${clause}` : "";
       const row = this.sql
-        .exec<{
-          d: number;
-        }>(`SELECT MIN(dueAt) AS d FROM commitments WHERE status = 'pending'`)
+        .exec<{ d: number }>(
+          `SELECT MIN(dueAt) AS d FROM commitments ${whereSql}`,
+          ...params
+        )
         .one();
       return row?.d;
     }
-    const pending = this.list.filter((c) => c.status === "pending");
+    const pending = this.list.filter(
+      (c) => this.matchesScope(c) && c.status === "pending"
+    );
     return pending.length
       ? Math.min(...pending.map((c) => c.dueAt))
       : undefined;
   }
 
-  private fetchAll(): Commitment[] {
-    return this.rowsToCommitments(
-      this.sql!.exec(
-        `SELECT * FROM commitments ORDER BY createdAt ASC`
-      ).toArray()
-    );
-  }
   private fetchWhere(where: string, args: any[] = []): Commitment[] {
+    const [clause, params] = this.applyScope(where, args);
+    const whereSql = clause.trim().length ? `WHERE ${clause}` : "";
     return this.rowsToCommitments(
-      this.sql!.exec(
-        `SELECT * FROM commitments WHERE ${where} ORDER BY dueAt ASC`,
-        ...args
-      ).toArray()
+      this.sql!
+        .exec(
+          `SELECT * FROM commitments ${whereSql} ORDER BY dueAt ASC`,
+          ...params
+        )
+        .toArray()
     );
   }
+
+  private applyScope(where: string, args: any[] = []): [string, any[]] {
+    if (!this.scopeAgentId) return [where, args];
+    const trimmed = where.trim();
+    const clause = trimmed.length
+      ? `${trimmed} AND toAgentId = ?`
+      : `toAgentId = ?`;
+    return [clause, [...args, this.scopeAgentId]];
+  }
+
+  private matchesScope(c: Commitment): boolean {
+    return !this.scopeAgentId || c.toAgentId === this.scopeAgentId;
+  }
+
   private rowsToCommitments(rows: any[]): Commitment[] {
     return (rows as any[]).map((r) => ({
       id: r.id,

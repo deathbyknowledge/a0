@@ -17,12 +17,16 @@ export interface LlmBeliefOracle {
     workingSet: Belief[]
   ): Promise<OracleVerdict>;
   equal?(a: Belief, b: Belief): Promise<OracleVerdict>;
-  contradicts?(a: Belief, b: Belief): Promise<OracleVerdict>;
+  contradicts(a: Belief, b: Belief): Promise<OracleVerdict>;
 }
 
 export class UnimplementedOracle implements LlmBeliefOracle {
   async entailedBy(): Promise<OracleVerdict> {
-    throw new Error("unimplemented");
+    return { verdict: "U" };
+  }
+
+  async contradicts(): Promise<OracleVerdict> {
+    return { verdict: "U" };
   }
 }
 
