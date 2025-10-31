@@ -8,7 +8,7 @@
 // is the SimpleInformRule below. See paper: Fig. 1 (p. 69) for the loop; §6.1–6.2 for
 // speech acts and execution semantics.
 
-import type { Agent } from "./runtime";
+import type { Agent } from "./agent";
 import type { MentalCondition } from "./types";
 
 export interface Env {

@@ -103,21 +103,16 @@ export class ProgramCompiler {
           Array.isArray(form[2]) ? form[2][0] : (form[2] ?? form[1])
         );
       } else if (head === "CAPABILITIES" || head === "CAPABILITIES:=") {
-        const items = (form.slice(1).flat() as S[]).filter((x) =>
-          Array.isArray(x)
-        ) as S[];
+        const hasAssign = String(form[1]).toUpperCase() === ":=";
+        const body = (hasAssign ? form.slice(2) : form.slice(1)) as S[];
+        const items = body.filter((x) => Array.isArray(x)) as S[];
         for (const it of items) {
-          // ( <DO name> <mntlcond|true> )
+          // ( <DO name> <mntlcond|true> ) or ( name <mntlcond|true> )
           const [maybeDO, name, pre] = it as S[];
-          const isDO =
-            String(maybeDO).toUpperCase() === "DO" ||
-            String(maybeDO).startsWith("DO");
+          const isDO = String(maybeDO).toUpperCase() === "DO" || String(maybeDO).startsWith("DO");
           const capName = isDO ? String(name) : String(maybeDO);
           const precond = this.parseMntlCond(isDO ? pre : name);
-          capabilityDefs.push({
-            name: capName,
-            precond: this.normalizeTRUE(precond)
-          });
+          capabilityDefs.push({ name: capName, precond: this.normalizeTRUE(precond) });
         }
       } else if (
         head === "INITIAL" &&

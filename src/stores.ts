@@ -14,7 +14,7 @@ import { nowSec } from "./utils";
 
 export class BeliefStore {
   private beliefs: Belief[] = [];
-  constructor(private oracle: LlmBeliefOracle) {}
+  constructor(private oracle: LlmBeliefOracle, private sql?: SqlStorage) {}
 
   async addGullibleFromInform(msg: Message): Promise<Belief> {
     if (msg.type !== "INFORM") throw new Error("not INFORM");
@@ -30,7 +30,23 @@ export class BeliefStore {
       source: `msg:${msg.id}`
     };
     // TODO: For demo we skip contradiction checks. Plug oracle.contradicts here.
-    this.beliefs.push(b);
+    if (this.sql) {
+      this.sql.exec(
+        `INSERT INTO beliefs (id, text, aboutTime, assertedAt, polarity, confidence, current, source)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
+        ...[
+          b.id,
+          b.text,
+          b.aboutTime ?? null,
+          b.assertedAt,
+          b.polarity ?? null,
+          b.confidence ?? null,
+          b.source ?? null,
+        ]
+      );
+    } else {
+      this.beliefs.push(b);
+    }
     return b;
   }
 
@@ -42,19 +58,42 @@ export class BeliefStore {
   }
 
   allCurrent(): Belief[] {
+    if (this.sql) {
+      const rows = this.sql
+        .exec(`SELECT * FROM beliefs WHERE current = 1 ORDER BY assertedAt ASC`)
+        .toArray() as any[];
+      return rows.map((r) => ({
+        id: r.id,
+        text: r.text,
+        aboutTime: r.aboutTime ?? undefined,
+        assertedAt: r.assertedAt,
+        polarity: r.polarity ?? undefined,
+        confidence: r.confidence ?? undefined,
+        current: Boolean(r.current),
+        source: r.source ?? undefined,
+      }));
+    }
     return this.beliefs.filter((b) => b.current);
   }
 }
 
 export class CommitmentLedger {
   private list: Commitment[] = [];
+  constructor(private sql?: SqlStorage) {}
+
   all(): Commitment[] {
+    if (this.sql) return this.fetchAll();
     return this.list.slice();
   }
+
   pending(): Commitment[] {
+    if (this.sql) return this.fetchWhere(`status = 'pending'`);
     return this.list.filter((c) => c.status === "pending");
   }
+
   byHash(hash: string): Commitment[] {
+    if (this.sql)
+      return this.fetchWhere(`actionHash = ? AND status = 'pending'`, [hash]);
     return this.list.filter(
       (c) => c.actionHash === hash && c.status === "pending"
     );
@@ -69,10 +108,37 @@ export class CommitmentLedger {
     if (!isRefrain && conflicts.some((x) => x.payload.kind === "REFRAIN")) {
       throw new Error("conflict: action vs existing REFRAIN");
     }
-    this.list.push(c);
+    if (this.sql) {
+      this.sql.exec(
+        `INSERT INTO commitments (id, toAgentId, payloadJson, actionHash, dueAt, status, createdAt, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        ...[
+          c.id,
+          c.toAgentId,
+          JSON.stringify(c.payload),
+          c.actionHash,
+          c.dueAt,
+          c.status,
+          c.createdAt,
+          c.updatedAt,
+        ]
+      );
+    } else {
+      this.list.push(c);
+    }
   }
 
   cancelByHash(hash: string): number {
+    if (this.sql) {
+      const rows = this.sql
+        .exec(
+          `UPDATE commitments SET status = 'canceled', updatedAt = ?
+           WHERE actionHash = ? AND status = 'pending' RETURNING id`,
+          ...[nowSec(), hash]
+        )
+        .toArray();
+      return rows.length;
+    }
     let n = 0;
     for (const c of this.list) {
       if (c.actionHash === hash && c.status === "pending") {
@@ -85,6 +151,34 @@ export class CommitmentLedger {
   }
 
   due(now: number): Commitment[] {
-    return this.list.filter(c => c.status === "pending" && c.dueAt <= now);
+    if (this.sql)
+      return this.fetchWhere(`status = 'pending' AND dueAt <= ?`, [now]);
+    return this.list.filter((c) => c.status === "pending" && c.dueAt <= now);
+  }
+
+  private fetchAll(): Commitment[] {
+    return this.rowsToCommitments(
+      this.sql!.exec(`SELECT * FROM commitments ORDER BY createdAt ASC`).toArray()
+    );
+  }
+  private fetchWhere(where: string, args: any[] = []): Commitment[] {
+    return this.rowsToCommitments(
+      this.sql!
+        .exec(`SELECT * FROM commitments WHERE ${where} ORDER BY dueAt ASC`, ...args)
+        .toArray()
+    );
+  }
+  private rowsToCommitments(rows: any[]): Commitment[] {
+    return (rows as any[]).map((r) => ({
+      id: r.id,
+      toAgentId: r.toAgentId,
+      payload: JSON.parse(r.payloadJson),
+      actionHash: r.actionHash,
+      dueAt: r.dueAt,
+      status: r.status,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+      causeMsgId: r.causeMsgId ?? undefined,
+    }));
   }
 }
