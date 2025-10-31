@@ -1,32 +1,40 @@
 {
   "compatibility_date": "2025-03-14",
-  "compatibility_flags": ["nodejs_compat",
-      // adding these flags since the vitest runner needs them
-      "enable_nodejs_tty_module",
-      "enable_nodejs_fs_module",
-      "enable_nodejs_http_modules",
-      "enable_nodejs_perf_hooks_module"
-],
+  "compatibility_flags": [
+    "nodejs_compat",
+    // adding these flags since the vitest runner needs them
+    "enable_nodejs_tty_module",
+    "enable_nodejs_fs_module",
+    "enable_nodejs_http_modules",
+    "enable_nodejs_perf_hooks_module",
+  ],
+  "rules": [
+    {
+      "type": "Text",
+      "globs": ["**/*.a0"],
+      "fallthrough": true,
+    },
+  ],
   "durable_objects": {
     "bindings": [
       {
         "class_name": "RuntimeDO",
-        "name": "RUNTIME"
-      }
-    ]
+        "name": "RUNTIME",
+      },
+    ],
   },
   "r2_buckets": [
     {
       "binding": "FS",
-      "bucket_name": "runtime-bucket"
-    }
+      "bucket_name": "runtime-bucket",
+    },
   ],
   "main": "src/index.ts",
   "migrations": [
     {
       "new_sqlite_classes": ["RuntimeDO"],
-      "tag": "v1"
-    }
+      "tag": "v1",
+    },
   ],
-  "name": "agentos"
+  "name": "agentos",
 }

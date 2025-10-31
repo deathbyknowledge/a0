@@ -8,13 +8,16 @@ import type {
   InformContent,
   Message,
   Truth,
-  Commitment
+  Commitment,
 } from "./types";
 import { nowSec } from "./utils";
 
 export class BeliefStore {
   private beliefs: Belief[] = [];
-  constructor(private oracle: LlmBeliefOracle, private sql?: SqlStorage) {}
+  constructor(
+    private oracle: LlmBeliefOracle,
+    private sql?: SqlStorage
+  ) {}
 
   async addGullibleFromInform(msg: Message): Promise<Belief> {
     if (msg.type !== "INFORM") throw new Error("not INFORM");
@@ -27,7 +30,7 @@ export class BeliefStore {
       polarity: c.polarity ?? "pos",
       confidence: 1,
       current: true,
-      source: `msg:${msg.id}`
+      source: `msg:${msg.id}`,
     };
     // TODO: For demo we skip contradiction checks. Plug oracle.contradicts here.
     if (this.sql) {
@@ -51,10 +54,26 @@ export class BeliefStore {
   }
 
   // B(query) with LLM — currently unimplemented so rules below avoid B(…)
-  async B(_queryText: string, _aboutTime?: number): Promise<Truth> {
-    throw new Error(
-      "BeliefStore.B is unimplemented (plug your oracle + RAG here)."
+  async B(queryText: string, aboutTime?: number): Promise<Truth> {
+    if (this.sql) {
+      const args: any[] = [`%${queryText.toLowerCase()}%`];
+      const timeClause = aboutTime != null ? " AND aboutTime = ?" : "";
+      if (aboutTime != null) args.push(aboutTime);
+      const row = this.sql
+        .exec(
+          `SELECT 1 FROM beliefs WHERE current = 1
+         AND LOWER(text) LIKE ?${timeClause} LIMIT 1`,
+          ...args
+        )
+        .one();
+      return row ? "T" : "U";
+    }
+    const hit = this.allCurrent().some(
+      (b) =>
+        b.text.toLowerCase().includes(queryText.toLowerCase()) &&
+        (aboutTime == null || b.aboutTime === aboutTime)
     );
+    return hit ? "T" : "U";
   }
 
   allCurrent(): Belief[] {
@@ -150,22 +169,55 @@ export class CommitmentLedger {
     return n;
   }
 
+  updateStatus(id: string, status: Commitment["status"], now: number): void {
+    if (this.sql) {
+      this.sql.exec(
+        `UPDATE commitments SET status = ?, updatedAt = ? WHERE id = ?`,
+        ...[status, now, id]
+      );
+    } else {
+      const c = this.list.find((x) => x.id === id);
+      if (c) {
+        c.status = status;
+        c.updatedAt = now;
+      }
+    }
+  }
+
   due(now: number): Commitment[] {
     if (this.sql)
       return this.fetchWhere(`status = 'pending' AND dueAt <= ?`, [now]);
     return this.list.filter((c) => c.status === "pending" && c.dueAt <= now);
   }
 
+  nextDueAt(): number | undefined {
+    if (this.sql) {
+      const row = this.sql
+        .exec<{
+          d: number;
+        }>(`SELECT MIN(dueAt) AS d FROM commitments WHERE status = 'pending'`)
+        .one();
+      return row?.d;
+    }
+    const pending = this.list.filter((c) => c.status === "pending");
+    return pending.length
+      ? Math.min(...pending.map((c) => c.dueAt))
+      : undefined;
+  }
+
   private fetchAll(): Commitment[] {
     return this.rowsToCommitments(
-      this.sql!.exec(`SELECT * FROM commitments ORDER BY createdAt ASC`).toArray()
+      this.sql!.exec(
+        `SELECT * FROM commitments ORDER BY createdAt ASC`
+      ).toArray()
     );
   }
   private fetchWhere(where: string, args: any[] = []): Commitment[] {
     return this.rowsToCommitments(
-      this.sql!
-        .exec(`SELECT * FROM commitments WHERE ${where} ORDER BY dueAt ASC`, ...args)
-        .toArray()
+      this.sql!.exec(
+        `SELECT * FROM commitments WHERE ${where} ORDER BY dueAt ASC`,
+        ...args
+      ).toArray()
     );
   }
   private rowsToCommitments(rows: any[]): Commitment[] {

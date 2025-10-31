@@ -9,6 +9,7 @@ const stubBus: any = {
 class StubBeliefs {
   constructor(private texts: string[]) {}
   allCurrent() { return this.texts.map((t, i) => ({ id: String(i), text: t, assertedAt: 0, current: true })); }
+  B(query: string, aboutTime?: number) { return this.texts.some(t => t.toLowerCase().includes(query.toLowerCase())) ? 'T' : 'U'; }
 }
 class StubCommits {
   constructor(private hashes: Set<string>) {}

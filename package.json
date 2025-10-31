@@ -14,7 +14,8 @@
   },
   "type": "module",
   "dependencies": {
-    "agents": "^0.2.19"
+    "agents": "^0.2.19",
+    "hnsw": "^1.0.3"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.10.3",

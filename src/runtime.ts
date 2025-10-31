@@ -13,7 +13,9 @@ import type {
 } from "./types";
 import { actionHash, nowSec } from "./utils";
 import { Agent, CommitRule, type RuleContext } from "./agent";
-import { Agent as Host } from "agents";
+import { DurableObject } from "cloudflare:workers";
+import { ProgramCompiler, DslCommitRule, type CompiledProgram } from "./dsl";
+
 
 /* =========================
  * Bus (in-DO)
@@ -22,10 +24,7 @@ import { Agent as Host } from "agents";
 class Bus {
   private seq = 0;
   private inboxes = new Map<string, Message[]>();
-  constructor(
-    private sql: SqlStorage,
-    private messages: Message[]
-  ) {
+  constructor(private sql: SqlStorage) {
     this.sql.exec(`
     -- Messages (speech acts)
 CREATE TABLE IF NOT EXISTS messages (
@@ -149,24 +148,62 @@ CREATE INDEX IF NOT EXISTS idx_commitments_hash ON commitments(actionHash, statu
   }
 }
 
-export class RuntimeDO extends Host {
-  private bus!: Bus;
+export class RuntimeDO extends DurableObject {
+  private bus: Bus;
   private messages: Message[] = [];
-  private beliefs!: BeliefStore;
-  private commits!: CommitmentLedger;
-  private caps!: CapabilityRegistry;
+  private beliefs: BeliefStore;
+  private commits: CommitmentLedger;
+  private caps: CapabilityRegistry;
   private assistant!: Agent;
   private timegrainMs = 500;
-  private initialized = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.bus = new Bus(ctx.storage.sql);
+    this.beliefs = new BeliefStore(new UnimplementedOracle(), ctx.storage.sql);
+    this.commits = new CommitmentLedger(ctx.storage.sql);
+    this.caps = new CapabilityRegistry();
+
+    // Capabilities
+    this.caps.register({
+      name: "respond",
+      exec: async (agent, args) => {
+        // If you’ve got an LLM endpoint, call it here. Otherwise, echo.
+        const to = args?.to ?? "user";
+        const userText = String(args?.text ?? "");
+        const reply = await this.callLLMOrEcho(userText);
+        const act: InformAction = {
+          kind: "INFORM",
+          to,
+          factText: reply,
+          t: nowSec(),
+        };
+        // Side effect: send the INFORM right here to keep the demo trivial
+        await (agent as any).execAction?.(act, nowSec()); // uses agent.bus
+      },
+    });
+
+    // Agent program (rules)
+    this.assistant = new Agent(
+      "assistant",
+      this.bus,
+      this.beliefs,
+      this.commits,
+      this.caps,
+      [new SimpleInformRule()] // TODO: replace with DSL rule and a default program
+    );
   }
 
   async fetch(req: Request) {
     const url = new URL(req.url);
-    if (!this.initialized)
-      await this.init(url.searchParams.get("conversation") ?? undefined);
+
+    if (req.method === "POST" && url.pathname.endsWith("/program")) {
+      const src = await req.text();
+      const pc = new ProgramCompiler("assistant");
+      const spec = pc.compile(src);
+      await this.installProgram(spec);
+      return Response.json({ ok: true });
+    }
 
     if (req.method === "POST" && url.pathname.endsWith("/enqueue")) {
       const { conversationId, userId, text } = await req.json<any>();
@@ -193,53 +230,32 @@ export class RuntimeDO extends Host {
     return new Response("DO not found", { status: 404 });
   }
 
-  private async init(initialConversation?: string) {
-    await this.ctx.blockConcurrencyWhile(async () => {
-      if (this.initialized) return;
-      const __conv = initialConversation ?? "default";
+  private async scheduleNextAlarm() {
+    // TODO: we want more than just schedules on the next commitment due
+    const next = this.commits.nextDueAt();
+    if (!next) return;
 
-      // Load persisted messages if you want; we keep in-memory for tiny demo.
-      // this.messages = (await this.state.storage.get<Message[]>('messages')) ?? [];
+    // Durable Objects use ms epoch for alarms; your times are in seconds.
+    console.log("scheduling alarm for", next);
+    await this.ctx.storage.setAlarm(next * 1000);
+  }
 
-      this.bus = new Bus(this.ctx.storage.sql, this.messages);
-      this.beliefs = new BeliefStore(new UnimplementedOracle(), this.ctx.storage.sql);
-      this.commits = new CommitmentLedger(this.ctx.storage.sql);
-      this.caps = new CapabilityRegistry();
+  private async installProgram(spec: CompiledProgram) {
+    this.timegrainMs = spec.timegrainMs ?? this.timegrainMs;
+  
+    // caps
+    for (const def of spec.capabilityDefs) {
+      // add capability to agent here
+    }
+  
+    // rules
+    this.assistant.rules = spec.rules.map(r => new DslCommitRule(r));
+  }
 
-      // Register agents with the bus
-      this.bus.registerAgent("assistant");
-
-      // Capabilities
-      this.caps.register({
-        name: "respond",
-        exec: async (agent, args) => {
-          // If you’ve got an LLM endpoint, call it here. Otherwise, echo.
-          const to = args?.to ?? "user";
-          const userText = String(args?.text ?? "");
-          const reply = await this.callLLMOrEcho(userText);
-          const act: InformAction = {
-            kind: "INFORM",
-            to,
-            factText: reply,
-            t: nowSec(),
-          };
-          // Side effect: send the INFORM right here to keep the demo trivial
-          await (agent as any).execAction?.(act, nowSec()); // uses agent.bus
-        },
-      });
-
-      // Agent program (rules)
-      this.assistant = new Agent(
-        "assistant",
-        this.bus,
-        this.beliefs,
-        this.commits,
-        this.caps,
-        [new SimpleInformRule()] // TODO: replace with DSL rule and a default program
-      );
-
-      this.initialized = true;
-    });
+  async alarm() {
+    // Run one tick to execute due commitments and possibly schedule new ones
+    await this.tick();
+    await this.scheduleNextAlarm();
   }
 
   private async tick() {
@@ -253,36 +269,11 @@ export class RuntimeDO extends Host {
     // Phase 2: execute due
     await this.assistant.executeDue(now);
 
-    // Persist if you want:
-    // await this.state.storage.put('messages', this.messages);
+    await this.scheduleNextAlarm();
   }
 
   private async callLLMOrEcho(text: string): Promise<string> {
     return "a";
-    // if (this.env.LLM_URL && this.env.LLM_KEY) {
-    //   // Replace with your LLM call; keep it short and safe.
-    //   // throw new Error('unimplemented'); // uncomment to enforce wiring your LLM
-    //   try {
-    //     const r = await fetch(this.env.LLM_URL, {
-    //       method: "POST",
-    //       headers: {
-    //         "content-type": "application/json",
-    //         authorization: `Bearer ${this.env.LLM_KEY}`
-    //       },
-    //       body: JSON.stringify({ messages: [{ role: "user", content: text }] })
-    //     });
-    //     if (!r.ok) throw new Error(`LLM ${r.status}`);
-    //     const data = await r.json<any>();
-    //     // Map your provider’s format:
-    //     return (
-    //       String(data.choices?.[0]?.message?.content ?? "").trim() ||
-    //       `(no content)`
-    //     );
-    //   } catch (e: any) {
-    //     return `LLM error: ${e?.message ?? e}`;
-    //   }
-    // }
-    // return `you said: ${text}`;
   }
 }
 

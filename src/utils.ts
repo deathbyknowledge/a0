@@ -26,3 +26,18 @@ export function stableStringify(o: any): string {
   };
   return JSON.stringify(s(o));
 }
+
+function stripT(x: any): any {
+  if (!x || typeof x !== 'object') return x;
+  if (Array.isArray(x)) return x.map(stripT);
+  const out: any = {};
+  for (const k of Object.keys(x).sort()) {
+    if (k === 't') continue;      // ignore time for cancellation semantics
+    out[k] = stripT(x[k]);
+  }
+  return out;
+}
+
+export function actionCancelHash(a: Action): string {
+  return `sha256:${stableStringify(stripT(a))}`;
+}

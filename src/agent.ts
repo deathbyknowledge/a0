@@ -1,6 +1,14 @@
-import type { Action, Belief, Commitment, MentalCondition, Message, Truth } from './types';
-import { actionHash } from './utils';
-import type { BeliefStore, CommitmentLedger } from './stores';
+import type {
+  Action,
+  Belief,
+  Commitment,
+  MentalCondition,
+  Message,
+  Truth,
+  UnrequestContent,
+} from "./types";
+import { actionHash } from "./utils";
+import type { BeliefStore, CommitmentLedger } from "./stores";
 
 export interface RuleContext {
   inbox: Message[];
@@ -30,9 +38,9 @@ export class Agent {
       this.currentConversationId = inbox[inbox.length - 1]!.conversationId;
     }
     for (const m of inbox) {
-      if (m.type === 'INFORM') await this.beliefs.addGullibleFromInform(m);
-      if (m.type === 'UNREQUEST') {
-        const hash = actionHash((m.content as any).action);
+      if (m.type === "INFORM") await this.beliefs.addGullibleFromInform(m);
+      if (m.type === "UNREQUEST") {
+        const hash = actionHash((m.content as UnrequestContent).action);
         this.commitments.cancelByHash(hash);
       }
     }
@@ -43,21 +51,24 @@ export class Agent {
     for (const rule of this.rules) {
       const actions = await rule.evaluate(this, ctx);
       for (const a of actions) {
-        const dueAt = typeof (a as any).t === 'number' ? (a as any).t : now;
+        const dueAt = typeof (a as any).t === "number" ? (a as any).t : now;
         const c: Commitment = {
           id: crypto.randomUUID(),
           toAgentId: targetAgentFor(a, this.id),
           payload: a,
           actionHash: actionHash(a),
           dueAt,
-          status: 'pending',
+          status: "pending",
           createdAt: now,
           updatedAt: now,
         };
-        if (a.kind === 'DO') {
+        if (a.kind === "DO") {
           const cap = this.caps.get(a.name);
           if (!cap) continue;
-          // TODO: If cap.precond exists, evaluate with beliefs (unimplemented here).
+          if (cap.precond) {
+            const v = await this.evalMental(cap.precond);
+            if (v !== "T") continue;
+          }
         }
         this.commitments.add(c);
       }
@@ -67,103 +78,102 @@ export class Agent {
   async executeDue(now: number): Promise<void> {
     const due = this.commitments.due(now);
     for (const c of due) {
+      let ok = true;
       try {
         await this.execAction(c.payload, now);
-        c.status = 'executed';
       } catch {
-        c.status = 'failed';
+        ok = false;
       }
-      c.updatedAt = now;
+      // persist (SQL or memory)
+      this.commitments.updateStatus(c.id, ok ? "executed" : "failed", now);
     }
   }
 
   async evalMental(m: MentalCondition): Promise<Truth> {
     switch (m.kind) {
-      case 'TRUE':
-        return 'T';
-      case 'B': {
-        // naive: substring over current beliefs
-        const q = m.queryText.toLowerCase();
-        const hit = this.beliefs
-          .allCurrent()
-          .some((b) => b.text.toLowerCase().includes(q));
-        return hit ? 'T' : 'U'; // leave 'F' for explicit negation later
-      }
-      case 'CMT': {
+      case "TRUE":
+        return "T";
+      case "B":
+        return await this.beliefs.B(m.queryText, m.aboutTime);
+      case "CMT": {
         const hash = actionHash(m.action);
         const exists = this.commitments.byHash(hash).length > 0;
-        return exists ? 'T' : 'F';
+        return exists ? "T" : "F";
       }
-      case 'AND': {
-        let acc: Truth = 'T';
+      case "AND": {
+        let acc: Truth = "T";
         for (const c of m.children) {
           const v = await this.evalMental(c);
-          if (v === 'F') return 'F';
-          if (v === 'U') acc = 'U';
+          if (v === "F") return "F";
+          if (v === "U") acc = "U";
         }
         return acc;
       }
-      case 'OR': {
-        let acc: Truth = 'F';
+      case "OR": {
+        let acc: Truth = "F";
         for (const c of m.children) {
           const v = await this.evalMental(c);
-          if (v === 'T') return 'T';
-          if (v === 'U') acc = 'U';
+          if (v === "T") return "T";
+          if (v === "U") acc = "U";
         }
         return acc;
       }
-      case 'NOT': {
+      case "NOT": {
         const v = await this.evalMental(m.child);
-        return v === 'T' ? 'F' : v === 'F' ? 'T' : 'U';
+        return v === "T" ? "F" : v === "F" ? "T" : "U";
       }
     }
   }
 
   private async execAction(a: Action, now: number): Promise<void> {
-    const conversationId = this.currentConversationId ?? 'default';
+    const conversationId = this.currentConversationId ?? "default";
     switch (a.kind) {
-      case 'INFORM':
+      case "INFORM":
         this.bus.send({
-          type: 'INFORM',
+          type: "INFORM",
           src: this.id,
           dst: a.to,
           aboutTime: a.t,
           conversationId,
-          content: { kind: 'INFORM', factText: a.factText, factAboutTime: a.t },
+          content: { kind: "INFORM", factText: a.factText, factAboutTime: a.t },
         });
         return;
-      case 'REQUEST':
+      case "REQUEST":
         this.bus.send({
-          type: 'REQUEST',
+          type: "REQUEST",
           src: this.id,
           dst: a.to,
           aboutTime: a.t,
           conversationId,
-          content: { kind: 'REQUEST', action: a.action },
+          content: { kind: "REQUEST", action: a.action },
         });
         return;
-      case 'UNREQUEST':
+      case "UNREQUEST":
         this.bus.send({
-          type: 'UNREQUEST',
+          type: "UNREQUEST",
           src: this.id,
           dst: a.to,
           aboutTime: a.t,
           conversationId,
-          content: { kind: 'UNREQUEST', action: a.action },
+          content: { kind: "UNREQUEST", action: a.action },
         });
         return;
-      case 'DO': {
+      case "DO": {
         const cap = this.caps.get(a.name);
         if (!cap) throw new Error(`unknown capability: ${a.name}`);
-        // TODO: re-check cap.precond here.
-        await cap.exec(this as any, a.args);
+        if (cap.precond) {
+          const v = await this.evalMental(cap.precond);
+          if (v !== "T") return; // skip silently; in AGENT-0, IF/precond gate execution
+        }
+        await cap.exec(this, a.args);
         return;
       }
-      case 'IF': {
-        // TODO: Mental conditions eval is unimplemented in this tiny demo.
-        throw new Error('IF action not supported in demo');
+      case "IF": {
+        const v = await this.evalMental(a.cond);
+        if (v === "T") await this.execAction(a.action, now);
+        return; // 'U' or 'F' → no-op
       }
-      case 'REFRAIN':
+      case "REFRAIN":
         return; // inert at execution
     }
   }
@@ -171,11 +181,11 @@ export class Agent {
 
 function targetAgentFor(a: Action, self: string): string {
   switch (a.kind) {
-    case 'INFORM':
+    case "INFORM":
       return a.to;
-    case 'REQUEST':
+    case "REQUEST":
       return a.to;
-    case 'UNREQUEST':
+    case "UNREQUEST":
       return a.to;
     default:
       return self;

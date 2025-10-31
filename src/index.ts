@@ -72,6 +72,13 @@ export default {
       );
     }
 
+    if (req.method === "POST" && url.pathname === "/api/program") {
+      const { text } = await req.json<any>();
+      const id = env.RUNTIME.idFromName("default");
+      const stub = env.RUNTIME.get(id);
+      return stub.fetch("http://do/program", { method: "POST", body: text });
+    }
+
     return new Response("Not found", { status: 404 });
   }
 };
