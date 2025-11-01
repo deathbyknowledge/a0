@@ -9,6 +9,7 @@ import type {
   Message,
   MentalCondition,
   UnrequestContent,
+  Commitment
 } from "./types";
 import { actionHash, nowSec } from "./utils";
 import { Agent, CommitRule, type RuleContext } from "./agent";

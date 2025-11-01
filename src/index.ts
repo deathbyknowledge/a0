@@ -95,7 +95,7 @@ export default {
         // For POST/PUT requests, try to get workspace from body
         const clonedReq = req.clone();
         try {
-          const body = await clonedReq.json();
+          const body = await clonedReq.json<{workspace: string}>();
           workspaceId = body.workspace;
         } catch {
           // If body parsing fails, just use default

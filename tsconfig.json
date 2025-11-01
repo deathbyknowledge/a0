@@ -23,5 +23,5 @@
     "strict": true,
     "skipLibCheck": true,
   },
-  "include": ["src", "test", "client", "programs/**/*.a0.d.ts", "worker-configuration.d.ts"]
+  "include": ["src", "test", "client", "./a0.d.ts", "./worker-configuration.d.ts"]
 }
