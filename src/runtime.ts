@@ -296,13 +296,15 @@ export class RuntimeDO extends DurableObject {
         const to = args?.to ?? "user";
         const userText = String(args?.text ?? "");
         const reply = await this.callLLMOrEcho(userText);
-        const act: InformAction = {
-          kind: "INFORM",
-          to,
-          factText: reply,
-          t: nowSec(),
-        };
-        await (agent as any).execAction?.(act, nowSec());
+        // Send INFORM directly via bus instead of execAction to avoid bypassing commitment system
+        const conversationId = (agent as any).currentConversationId ?? "default";
+        this.bus.send({
+          type: "INFORM",
+          src: agent.id,
+          dst: to,
+          conversationId,
+          content: { kind: "INFORM", factText: reply },
+        });
       },
     });
     registry.register({
@@ -310,13 +312,15 @@ export class RuntimeDO extends DurableObject {
       exec: async (agent, args) => {
         const to = args?.to ?? "user";
         const text = String(args?.text ?? "");
-        const act: InformAction = {
-          kind: "INFORM",
-          to,
-          factText: text,
-          t: nowSec(),
-        };
-        await (agent as any).execAction?.(act, nowSec());
+        // Send INFORM directly via bus instead of execAction to avoid bypassing commitment system
+        const conversationId = (agent as any).currentConversationId ?? "default";
+        this.bus.send({
+          type: "INFORM",
+          src: agent.id,
+          dst: to,
+          conversationId,
+          content: { kind: "INFORM", factText: text },
+        });
       },
     });
     return registry;
@@ -1154,6 +1158,7 @@ export class RuntimeDO extends DurableObject {
   }
 
   private async tick() {
+    console.log("tick");
     const now = nowSec();
     for (const [agentId, ctx] of this.agents) {
       const inbox = this.bus.drainInbox(agentId, 512);

@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { Agent } from '../src/agent';
+import { Agent, CommitRule } from '../src/agent';
+import type { Message, Commitment, Action, Belief } from '../src/types';
+import { actionHash } from '../src/utils';
 
 const stubBus: any = {
   send() {},
@@ -7,13 +9,71 @@ const stubBus: any = {
 };
 
 class StubBeliefs {
-  constructor(private texts: string[]) {}
-  allCurrent() { return this.texts.map((t, i) => ({ id: String(i), text: t, assertedAt: 0, current: true, agentId: 'assistant' })); }
-  B(query: string, aboutTime?: number) { return this.texts.some(t => t.toLowerCase().includes(query.toLowerCase())) ? 'T' : 'U'; }
+  private beliefs: Belief[] = [];
+  constructor(private texts: string[]) {
+    this.beliefs = texts.map((t, i) => ({ 
+      id: String(i), 
+      text: t, 
+      assertedAt: 0, 
+      current: true, 
+      agentId: 'assistant' 
+    }));
+  }
+  allCurrent() { return this.beliefs; }
+  async B(query: string, aboutTime?: number) { 
+    return this.texts.some(t => t.toLowerCase().includes(query.toLowerCase())) ? 'T' : 'U'; 
+  }
+  async addGullibleFromInform(msg: Message) {
+    const belief: Belief = {
+      id: crypto.randomUUID(),
+      text: (msg.content as any).factText,
+      assertedAt: msg.sentAt,
+      current: true,
+      agentId: 'assistant',
+    };
+    this.beliefs.push(belief);
+    this.texts.push(belief.text);
+    return belief;
+  }
 }
+
 class StubCommits {
+  private commits: Commitment[] = [];
   constructor(private hashes: Set<string>) {}
-  byHash(h: string) { return this.hashes.has(h) ? [{ id: 'x', actionHash: h, status: 'pending' }] as any : []; }
+  byHash(h: string) { 
+    return this.commits.filter(c => c.actionHash === h && c.status === 'pending');
+  }
+  add(c: Commitment) {
+    const isRefrain = c.payload.kind === 'REFRAIN';
+    const conflicts = this.byHash(c.actionHash).filter((x) => x.id !== c.id);
+    if (isRefrain && conflicts.some((x) => x.payload.kind !== 'REFRAIN')) {
+      throw new Error('conflict: REFRAIN vs existing action');
+    }
+    if (!isRefrain && conflicts.some((x) => x.payload.kind === 'REFRAIN')) {
+      throw new Error('conflict: action vs existing REFRAIN');
+    }
+    this.commits.push(c);
+  }
+  due(now: number) {
+    return this.commits.filter(c => c.status === 'pending' && c.dueAt <= now);
+  }
+  updateStatus(id: string, status: Commitment['status'], now: number) {
+    const c = this.commits.find(x => x.id === id);
+    if (c) {
+      c.status = status;
+      c.updatedAt = now;
+    }
+  }
+  cancelByHash(hash: string) {
+    let n = 0;
+    for (const c of this.commits) {
+      if (c.actionHash === hash && c.status === 'pending') {
+        c.status = 'canceled';
+        n++;
+      }
+    }
+    return n;
+  }
 }
 
 describe('Agent.evalMental', () => {
@@ -29,5 +89,218 @@ describe('Agent.evalMental', () => {
     expect(await a.evalMental({ kind: 'NOT', child: { kind: 'B', queryText: 'dogs' } })).toBe('U');
     expect(await a.evalMental({ kind: 'AND', children: [{ kind: 'TRUE' }, { kind: 'B', queryText: 'cats' }] })).toBe('T');
     expect(await a.evalMental({ kind: 'OR', children: [{ kind: 'B', queryText: 'dogs' }, { kind: 'B', queryText: 'cats' }] })).toBe('T');
+  });
+
+  it('evaluates CMT (commitment) mental condition', async () => {
+    const beliefs = new StubBeliefs([]);
+    const action: Action = { kind: 'DO', name: 'respond', args: { to: 'user' } };
+    const hash = actionHash(action);
+    const commits = new StubCommits(new Set([hash]));
+    commits.add({
+      id: 'c1',
+      toAgentId: 'assistant',
+      payload: action,
+      actionHash: hash,
+      dueAt: 100,
+      status: 'pending',
+      createdAt: 0,
+      updatedAt: 0,
+    });
+    const caps = { get: (_: string) => undefined };
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, []);
+
+    // Should return T because commitment exists
+    expect(await a.evalMental({ kind: 'CMT', action })).toBe('T');
+    
+    // Should return F for non-existent commitment
+    const otherAction: Action = { kind: 'DO', name: 'other', args: {} };
+    expect(await a.evalMental({ kind: 'CMT', action: otherAction })).toBe('F');
+  });
+});
+
+describe('Agent.assimilateInbox', () => {
+  it('adds beliefs from INFORM messages', async () => {
+    const beliefs = new StubBeliefs([]);
+    const commits = new StubCommits(new Set());
+    const caps = { get: (_: string) => undefined };
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, []);
+
+    const msg: Message = {
+      id: 1,
+      type: 'INFORM',
+      src: 'user',
+      dst: 'assistant',
+      sentAt: 100,
+      conversationId: 'c1',
+      content: { kind: 'INFORM', factText: 'the sky is blue' },
+    };
+
+    await a.assimilateInbox([msg]);
+    
+    const currentBeliefs = (beliefs as any).allCurrent();
+    expect(currentBeliefs.length).toBe(1);
+    expect(currentBeliefs[0].text).toBe('the sky is blue');
+  });
+
+  it('cancels commitments from UNREQUEST messages', async () => {
+    const beliefs = new StubBeliefs([]);
+    const action: Action = { kind: 'DO', name: 'respond', args: { to: 'user' } };
+    const hash = actionHash(action);
+    const commits = new StubCommits(new Set([hash]));
+    commits.add({
+      id: 'c1',
+      toAgentId: 'assistant',
+      payload: action,
+      actionHash: hash,
+      dueAt: 100,
+      status: 'pending',
+      createdAt: 0,
+      updatedAt: 0,
+    });
+    const caps = { get: (_: string) => undefined };
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, []);
+
+    const msg: Message = {
+      id: 2,
+      type: 'UNREQUEST',
+      src: 'user',
+      dst: 'assistant',
+      sentAt: 110,
+      conversationId: 'c1',
+      content: { kind: 'UNREQUEST', action },
+    };
+
+    await a.assimilateInbox([msg]);
+    
+    expect(commits.byHash(hash).length).toBe(0); // Should be canceled
+  });
+});
+
+describe('Agent.applyRules', () => {
+  it('creates commitments from rule evaluation', async () => {
+    const beliefs = new StubBeliefs(['I can help']);
+    const commits = new StubCommits(new Set());
+    const caps = { get: (name: string) => name === 'respond' ? { name: 'respond', exec: async () => {} } : undefined };
+    
+    class TestRule extends CommitRule {
+      async evaluate(_agent: any, ctx: any): Promise<Action[]> {
+        if (ctx.inbox.length > 0) {
+          return [{ kind: 'DO', name: 'respond', args: { to: 'user' } }];
+        }
+        return [];
+      }
+    }
+    
+    const rule = new TestRule();
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, [rule]);
+
+    const msg: Message = {
+      id: 1,
+      type: 'INFORM',
+      src: 'user',
+      dst: 'assistant',
+      sentAt: 100,
+      conversationId: 'c1',
+      content: { kind: 'INFORM', factText: 'hello' },
+    };
+
+    await a.applyRules([msg], 100);
+    
+    const action: Action = { kind: 'DO', name: 'respond', args: { to: 'user' } };
+    const hash = actionHash(action);
+    expect(commits.byHash(hash).length).toBe(1);
+  });
+
+  it('respects capability preconditions', async () => {
+    const beliefs = new StubBeliefs([]);
+    const commits = new StubCommits(new Set());
+    const caps = { 
+      get: (name: string) => name === 'respond' ? { 
+        name: 'respond', 
+        precond: { kind: 'B', queryText: 'authorized' },
+        exec: async () => {} 
+      } : undefined 
+    };
+    
+    class TestRule extends CommitRule {
+      async evaluate(_agent: any, _ctx: any): Promise<Action[]> {
+        return [{ kind: 'DO', name: 'respond', args: { to: 'user' } }];
+      }
+    }
+    
+    const rule = new TestRule();
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, [rule]);
+
+    await a.applyRules([], 100);
+    
+    // Precondition not met, so no commitment should be created
+    const action: Action = { kind: 'DO', name: 'respond', args: { to: 'user' } };
+    const hash = actionHash(action);
+    expect(commits.byHash(hash).length).toBe(0);
+  });
+});
+
+describe('Agent.executeDue', () => {
+  it('executes due commitments and updates status', async () => {
+    const beliefs = new StubBeliefs([]);
+    const commits = new StubCommits(new Set());
+    let capExecuted = false;
+    const caps = { 
+      get: (name: string) => name === 'test' ? { 
+        name: 'test', 
+        exec: async () => { capExecuted = true; } 
+      } : undefined 
+    };
+    
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, []);
+    
+    const action: Action = { kind: 'DO', name: 'test', args: {} };
+    const commitment: Commitment = {
+      id: 'c1',
+      toAgentId: 'assistant',
+      payload: action,
+      actionHash: actionHash(action),
+      dueAt: 100,
+      status: 'pending',
+      createdAt: 90,
+      updatedAt: 90,
+    };
+    commits.add(commitment);
+
+    await a.executeDue(110);
+    
+    expect(capExecuted).toBe(true);
+    expect(commits.due(110).length).toBe(0); // Should be executed now
+  });
+
+  it('handles capability execution errors', async () => {
+    const beliefs = new StubBeliefs([]);
+    const commits = new StubCommits(new Set());
+    const caps = { 
+      get: (name: string) => name === 'fail' ? { 
+        name: 'fail', 
+        exec: async () => { throw new Error('test error'); } 
+      } : undefined 
+    };
+    
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, []);
+    
+    const action: Action = { kind: 'DO', name: 'fail', args: {} };
+    const commitment: Commitment = {
+      id: 'c1',
+      toAgentId: 'assistant',
+      payload: action,
+      actionHash: actionHash(action),
+      dueAt: 100,
+      status: 'pending',
+      createdAt: 90,
+      updatedAt: 90,
+    };
+    commits.add(commitment);
+
+    await a.executeDue(110);
+    
+    // Should mark as failed, not throw
+    expect(commits.due(110).length).toBe(0);
   });
 });
