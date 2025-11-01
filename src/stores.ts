@@ -38,6 +38,36 @@ export class BeliefStore {
     const current = this.allCurrent();
     for (const existing of current) {
       const verdict = await this.oracle.contradicts(belief, existing);
+      
+      // Log oracle verdict
+      if (this.sql) {
+        this.sql.exec(
+          `INSERT INTO oracle_logs (id, agentId, operation, queryJson, beliefIdsJson, verdict, explanation, timestamp)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          crypto.randomUUID(),
+          this.agentId,
+          'contradicts',
+          JSON.stringify({ newBelief: belief, existingBelief: existing }),
+          JSON.stringify([belief.id, existing.id]),
+          verdict.verdict,
+          verdict.explanation ?? null,
+          nowSec()
+        );
+        
+        // Queue contradiction for triage
+        if (verdict.verdict === "T") {
+          this.sql.exec(
+            `INSERT INTO contradiction_queue (id, agentId, newBeliefId, conflictingBeliefId, status, queuedAt)
+             VALUES (?, ?, ?, ?, 'pending', ?)`,
+            crypto.randomUUID(),
+            this.agentId,
+            belief.id,
+            existing.id,
+            nowSec()
+          );
+        }
+      }
+      
       if (verdict.verdict === "T") {
         this.markBeliefAsNotCurrent(existing.id);
       }
@@ -70,6 +100,24 @@ export class BeliefStore {
       { text: queryText, aboutTime },
       workingSet
     );
+    
+    // Log oracle verdict
+    if (this.sql) {
+      const usedBeliefIds = verdict.usedBeliefIds ?? [];
+      this.sql.exec(
+        `INSERT INTO oracle_logs (id, agentId, operation, queryJson, beliefIdsJson, verdict, explanation, timestamp)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        crypto.randomUUID(),
+        this.agentId,
+        'entailedBy',
+        JSON.stringify({ text: queryText, aboutTime }),
+        JSON.stringify(usedBeliefIds),
+        verdict.verdict,
+        verdict.explanation ?? null,
+        nowSec()
+      );
+    }
+    
     if (verdict.verdict === "T" || verdict.verdict === "F") {
       return verdict.verdict;
     }

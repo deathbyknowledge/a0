@@ -1,6 +1,6 @@
 import { CapabilityRegistry } from ".";
 import { BeliefStore, CommitmentLedger } from "./stores";
-import { UnimplementedOracle } from "./logic";
+import { MockOracle } from "./logic";
 import type {
   Action,
   DoAction,
@@ -14,6 +14,7 @@ import { actionHash, nowSec } from "./utils";
 import { Agent, CommitRule, type RuleContext } from "./agent";
 import { DurableObject } from "cloudflare:workers";
 import { ProgramCompiler, DslCommitRule, type CompiledProgram } from "./dsl";
+import assistantProgram from "../programs/assistant.a0";
 
 
 /* =========================
@@ -66,6 +67,78 @@ CREATE TABLE IF NOT EXISTS commitments (
 );
 CREATE INDEX IF NOT EXISTS idx_commitments_due ON commitments(status, dueAt);
 CREATE INDEX IF NOT EXISTS idx_commitments_hash ON commitments(actionHash, status);
+
+-- Rule execution traces (for Rule Tracer)
+CREATE TABLE IF NOT EXISTS rule_traces (
+  id           TEXT PRIMARY KEY,
+  agentId      TEXT NOT NULL,
+  ruleIndex    INTEGER NOT NULL,
+  tickAt       INTEGER NOT NULL,
+  msgcondMatches TEXT, -- JSON array of envs
+  mentalResult TEXT,   -- T/F/U
+  mentalExplanation TEXT,
+  effectsCommitted INTEGER NOT NULL,
+  whyNotReason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_rule_traces_agent ON rule_traces(agentId, tickAt DESC);
+
+-- Oracle verdict logs
+CREATE TABLE IF NOT EXISTS oracle_logs (
+  id           TEXT PRIMARY KEY,
+  agentId      TEXT NOT NULL,
+  operation    TEXT NOT NULL, -- 'entailedBy' | 'contradicts'
+  queryJson    TEXT NOT NULL,
+  beliefIdsJson TEXT,
+  verdict      TEXT NOT NULL, -- T/F/U
+  explanation  TEXT,
+  timestamp    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oracle_logs_agent ON oracle_logs(agentId, timestamp DESC);
+
+-- Contradiction queue
+CREATE TABLE IF NOT EXISTS contradiction_queue (
+  id           TEXT PRIMARY KEY,
+  agentId      TEXT NOT NULL,
+  newBeliefId  TEXT NOT NULL,
+  conflictingBeliefId TEXT NOT NULL,
+  status       TEXT NOT NULL, -- 'pending' | 'resolved'
+  resolution   TEXT, -- 'keep_new' | 'keep_old' | 'negate' | 'retract'
+  queuedAt     INTEGER NOT NULL,
+  resolvedAt   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_contradiction_queue_agent ON contradiction_queue(agentId, status);
+
+-- Belief state transition events (for timeline)
+CREATE TABLE IF NOT EXISTS belief_events (
+  id           TEXT PRIMARY KEY,
+  agentId      TEXT NOT NULL,
+  beliefId     TEXT NOT NULL,
+  action       TEXT NOT NULL, -- 'insert' | 'retract'
+  timestamp    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_belief_events_agent_ts ON belief_events(agentId, timestamp DESC);
+
+-- Commitment state transition events (for timeline)
+CREATE TABLE IF NOT EXISTS commitment_events (
+  id           TEXT PRIMARY KEY,
+  commitmentId TEXT NOT NULL,
+  agentId      TEXT NOT NULL,
+  fromStatus   TEXT,
+  toStatus     TEXT NOT NULL,
+  timestamp    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_commitment_events_agent_ts ON commitment_events(agentId, timestamp DESC);
+
+-- Capability precondition checks (for Capabilities tab)
+CREATE TABLE IF NOT EXISTS capability_checks (
+  id           TEXT PRIMARY KEY,
+  agentId      TEXT NOT NULL,
+  capabilityName TEXT NOT NULL,
+  timestamp    INTEGER NOT NULL,
+  result       TEXT NOT NULL, -- T/F/U
+  oracleLogId  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_capability_checks_agent ON capability_checks(agentId, capabilityName, timestamp DESC);
 `);
   }
 
@@ -197,9 +270,10 @@ interface AgentContext {
 export class RuntimeDO extends DurableObject {
   private bus: Bus;
   private sql: SqlStorage;
-  private oracle = new UnimplementedOracle();
+  private oracle = new MockOracle();
   private agents = new Map<string, AgentContext>();
   private globalCaps: CapabilityRegistry;
+  private wsConnections = new Set<WebSocket>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -209,7 +283,7 @@ export class RuntimeDO extends DurableObject {
     this.ensureAgentSchema();
     this.loadPersistedAgents();
     if (!this.agents.has("assistant")) {
-      this.ensureAgent("assistant", { rules: [new SimpleInformRule()] });
+      this.initializeAssistant();
     }
   }
 
@@ -314,7 +388,7 @@ export class RuntimeDO extends DurableObject {
       };
       this.ensureAgent(row.id, {
         profile,
-        rules: [new SimpleInformRule()],
+        rules: [], // Rules will be set by applyProgramSpec if program exists
         skipPersist: true,
       });
       if (profile.programSource) {
@@ -400,6 +474,114 @@ export class RuntimeDO extends DurableObject {
   async fetch(req: Request) {
     const url = new URL(req.url);
 
+    // WebSocket upgrade
+    if (req.headers.get("Upgrade") === "websocket") {
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      
+      this.ctx.acceptWebSocket(server);
+      this.wsConnections.add(server);
+      
+      return new Response(null, {
+        status: 101,
+        webSocket: client,
+      });
+    }
+
+    // POST /api/program/preview - preview program changes without installing
+    if (req.method === "POST" && url.pathname.endsWith("/program/preview")) {
+      const { agentId, text } = await req.json<any>();
+      const targetId = agentId ?? "assistant";
+      
+      // Compile new program
+      const pc = new ProgramCompiler(targetId);
+      const newSrc = String(text ?? "");
+      const newSpec = pc.compile(newSrc);
+      
+      // Get current program if agent exists
+      const ctx = this.agents.get(targetId);
+      const currentSource = ctx?.profile.programSource || '';
+      let currentSpec: CompiledProgram | undefined;
+      
+      if (currentSource) {
+        try {
+          const currentPc = new ProgramCompiler(targetId);
+          currentSpec = currentPc.compile(currentSource);
+        } catch {
+          currentSpec = undefined;
+        }
+      }
+      
+      // Generate diff
+      const diff: any = {
+        timegrain: {
+          old: currentSpec?.timegrainMs ?? 500,
+          new: newSpec.timegrainMs ?? 500,
+        },
+        rules: {
+          added: [] as any[],
+          removed: [] as any[],
+          modified: [] as any[],
+        },
+        capabilities: {
+          added: [] as any[],
+          removed: [] as any[],
+          modified: [] as any[],
+        },
+        initialBeliefs: {
+          additions: newSpec.initialBeliefs,
+        },
+      };
+      
+      // Compare rules
+      const currentRuleTexts = currentSpec?.rules.map((r, i) => ({ index: i, text: JSON.stringify(r) })) || [];
+      const newRuleTexts = newSpec.rules.map((r, i) => ({ index: i, text: JSON.stringify(r) }));
+      
+      const currentRuleSet = new Set(currentRuleTexts.map(r => r.text));
+      const newRuleSet = new Set(newRuleTexts.map(r => r.text));
+      
+      for (const rule of newRuleTexts) {
+        if (!currentRuleSet.has(rule.text)) {
+          diff.rules.added.push({ index: rule.index, rule: newSpec.rules[rule.index] });
+        }
+      }
+      
+      for (const rule of currentRuleTexts) {
+        if (!newRuleSet.has(rule.text)) {
+          diff.rules.removed.push({ index: rule.index, rule: currentSpec!.rules[rule.index] });
+        }
+      }
+      
+      // Compare capabilities
+      const currentCapMap = new Map((currentSpec?.capabilityDefs || []).map(c => [c.name, c]));
+      const newCapMap = new Map(newSpec.capabilityDefs.map(c => [c.name, c]));
+      
+      for (const [name, def] of newCapMap) {
+        if (!currentCapMap.has(name)) {
+          diff.capabilities.added.push(def);
+        } else {
+          const oldDef = currentCapMap.get(name)!;
+          const oldPrecond = JSON.stringify(oldDef.precond);
+          const newPrecond = JSON.stringify(def.precond);
+          if (oldPrecond !== newPrecond) {
+            diff.capabilities.modified.push({
+              name,
+              oldPrecond: oldDef.precond,
+              newPrecond: def.precond,
+            });
+          }
+        }
+      }
+      
+      for (const [name, def] of currentCapMap) {
+        if (!newCapMap.has(name)) {
+          diff.capabilities.removed.push(def);
+        }
+      }
+      
+      return Response.json({ diff, newSpec, currentSpec });
+    }
+
     if (req.method === "POST" && url.pathname.endsWith("/program")) {
       const { agentId, text } = await req.json<any>();
       const targetId = agentId ?? "assistant";
@@ -411,8 +593,18 @@ export class RuntimeDO extends DurableObject {
       return Response.json({ ok: true });
     }
 
+    // GET /api/user/role - mock role for MVP (query param based)
+    if (req.method === "GET" && url.pathname === "/api/user/role") {
+      // For MVP: check query param, default to 'power'
+      // In production: integrate with real auth system
+      const role = url.searchParams.get("mock_role") || 'power';
+      return Response.json({ role });
+    }
+
     if (req.method === "POST" && url.pathname.endsWith("/enqueue")) {
       const { conversationId, userId, text, agentId } = await req.json<any>();
+      // MVP: Role enforcement placeholder - all roles can INFORM for now
+      // Future: restrict based on query param mock_role or real auth
       const targetId = agentId ?? "assistant";
       this.ensureAgent(targetId);
       const __conv = conversationId ?? "default";
@@ -441,6 +633,383 @@ export class RuntimeDO extends DurableObject {
       });
     }
 
+    // GET /api/agents/:id - individual agent details
+    const agentMatch = url.pathname.match(/\/api\/agents\/([^\/]+)$/);
+    if (req.method === "GET" && agentMatch) {
+      const agentId = agentMatch[1];
+      const ctx = this.agents.get(agentId);
+      if (!ctx) {
+        return new Response("Agent not found", { status: 404 });
+      }
+      
+      const unreadCount = this.sql.exec(
+        `SELECT COUNT(*) as count FROM messages WHERE dst = ? AND acked = 0`,
+        agentId
+      ).one() as { count: number };
+      
+      const pendingCommitments = ctx.commitments.pending().length;
+      const nextAlarmDue = ctx.commitments.nextDueAt();
+      
+      return Response.json({
+        id: agentId,
+        timegrainMs: ctx.profile.timegrainMs,
+        programSource: ctx.profile.programSource,
+        allowedCaps: ctx.caps.allowed(),
+        unreadCount: unreadCount.count,
+        pendingCommitments,
+        nextAlarmDue,
+      });
+    }
+
+    // GET /api/agents/:id/beliefs
+    const beliefsMatch = url.pathname.match(/\/api\/agents\/([^\/]+)\/beliefs$/);
+    if (req.method === "GET" && beliefsMatch) {
+      const agentId = beliefsMatch[1];
+      const ctx = this.agents.get(agentId);
+      if (!ctx) {
+        return new Response("Agent not found", { status: 404 });
+      }
+      
+      const current = ctx.beliefs.allCurrent();
+      
+      return Response.json({ current, assimilationLog: [] });
+    }
+
+    // GET /api/agents/:id/commitments
+    const commitmentsMatch = url.pathname.match(/\/api\/agents\/([^\/]+)\/commitments$/);
+    if (req.method === "GET" && commitmentsMatch) {
+      const agentId = commitmentsMatch[1];
+      const ctx = this.agents.get(agentId);
+      if (!ctx) {
+        return new Response("Agent not found", { status: 404 });
+      }
+      
+      const status = url.searchParams.get("status");
+      let commitments = ctx.commitments.all();
+      
+      if (status) {
+        commitments = commitments.filter((c) => c.status === status);
+      }
+      
+      return Response.json({ commitments });
+    }
+
+    // GET /api/agents/:id/rules
+    const rulesMatch = url.pathname.match(/\/api\/agents\/([^\/]+)\/rules$/);
+    if (req.method === "GET" && rulesMatch) {
+      const agentId = rulesMatch[1];
+      const ctx = this.agents.get(agentId);
+      if (!ctx) {
+        return new Response("Agent not found", { status: 404 });
+      }
+      
+      return Response.json({
+        rules: ctx.agent.rules.map((r, idx) => ({
+          index: idx,
+          type: r.constructor.name,
+        })),
+      });
+    }
+
+    // GET /api/agents/:id/rules/traces
+    const tracesMatch = url.pathname.match(/\/api\/agents\/([^\/]+)\/rules\/traces$/);
+    if (req.method === "GET" && tracesMatch) {
+      const agentId = tracesMatch[1];
+      const limit = parseInt(url.searchParams.get("limit") || "50", 10);
+      
+      const traces = this.sql.exec(
+        `SELECT * FROM rule_traces WHERE agentId = ? ORDER BY tickAt DESC LIMIT ?`,
+        agentId, limit
+      ).toArray();
+      
+      return Response.json({ traces });
+    }
+
+    // GET /api/agents/:id/capabilities
+    const capsMatch = url.pathname.match(/\/api\/agents\/([^\/]+)\/capabilities$/);
+    if (req.method === "GET" && capsMatch) {
+      const agentId = capsMatch[1];
+      const ctx = this.agents.get(agentId);
+      if (!ctx) {
+        return new Response("Agent not found", { status: 404 });
+      }
+      
+      const allowed = ctx.caps.allowed();
+      const capabilities = allowed.map((name) => {
+        const cap = ctx.caps.get(name);
+        return {
+          name,
+          precond: cap?.precond,
+        };
+      });
+      
+      return Response.json({ capabilities });
+    }
+
+    // POST /api/dry-run - preview commit decision without persisting
+    if (req.method === "POST" && url.pathname === "/api/dry-run") {
+      // MVP: Mock role check via query param
+      const role = url.searchParams.get("mock_role") || 'power';
+      if (role === 'operator') {
+        return new Response("Operator role not allowed for dry-run. Power role required.", { status: 403 });
+      }
+      
+      const { agentId, action } = await req.json<any>();
+      if (!agentId || !action) {
+        return new Response("Missing agentId or action", { status: 400 });
+      }
+      
+      const ctx = this.agents.get(agentId);
+      if (!ctx) {
+        return new Response("Agent not found", { status: 404 });
+      }
+      
+      // Run dry-run evaluation
+      const result = await this.dryRunAction(agentId, action);
+      return Response.json(result);
+    }
+
+    // GET /api/oracle/config - get current oracle configuration
+    if (req.method === "GET" && url.pathname === "/api/oracle/config") {
+      const config = this.oracle.getConfig();
+      return Response.json({ config });
+    }
+
+    // PUT /api/oracle/config - update oracle configuration
+    if (req.method === "PUT" && url.pathname === "/api/oracle/config") {
+      const { config } = await req.json<any>();
+      if (!config) {
+        return new Response("Missing config", { status: 400 });
+      }
+      this.oracle.updateConfig(config);
+      
+      // Broadcast config update
+      this.broadcast({
+        type: 'oracle_config_updated',
+        config: this.oracle.getConfig(),
+        timestamp: nowSec(),
+      });
+      
+      return Response.json({ ok: true, config: this.oracle.getConfig() });
+    }
+
+    // GET /api/oracle/logs - fetch oracle verdict logs
+    if (req.method === "GET" && url.pathname === "/api/oracle/logs") {
+      const agentId = url.searchParams.get("agent");
+      const operation = url.searchParams.get("operation");
+      const verdict = url.searchParams.get("verdict");
+      const limit = parseInt(url.searchParams.get("limit") || "50", 10);
+      const offset = parseInt(url.searchParams.get("offset") || "0", 10);
+      
+      let query = "SELECT * FROM oracle_logs WHERE 1=1";
+      const params: any[] = [];
+      
+      if (agentId) {
+        query += " AND agentId = ?";
+        params.push(agentId);
+      }
+      if (operation) {
+        query += " AND operation = ?";
+        params.push(operation);
+      }
+      if (verdict) {
+        query += " AND verdict = ?";
+        params.push(verdict);
+      }
+      
+      query += " ORDER BY timestamp DESC LIMIT ? OFFSET ?";
+      params.push(limit, offset);
+      
+      const logs = this.sql.exec(query, ...params).toArray();
+      
+      return Response.json({ logs });
+    }
+
+    // GET /api/contradictions - fetch pending contradictions
+    if (req.method === "GET" && url.pathname === "/api/contradictions") {
+      const agentId = url.searchParams.get("agent");
+      
+      let query = "SELECT * FROM contradiction_queue WHERE status = 'pending'";
+      const params: any[] = [];
+      
+      if (agentId) {
+        query += " AND agentId = ?";
+        params.push(agentId);
+      }
+      
+      query += " ORDER BY queuedAt DESC";
+      
+      const queue = this.sql.exec(query, ...params).toArray();
+      
+      // Enrich with belief details
+      const enriched = queue.map((item: any) => {
+        const newBelief = this.sql.exec(
+          "SELECT * FROM beliefs WHERE id = ?",
+          item.newBeliefId
+        ).one();
+        const conflictingBelief = this.sql.exec(
+          "SELECT * FROM beliefs WHERE id = ?",
+          item.conflictingBeliefId
+        ).one();
+        
+        return {
+          ...item,
+          newBelief,
+          conflictingBelief,
+        };
+      });
+      
+      return Response.json({ queue: enriched });
+    }
+
+    // POST /api/contradictions/:id/resolve - resolve a contradiction
+    if (req.method === "POST" && url.pathname.match(/^\/api\/contradictions\/[^/]+\/resolve$/)) {
+      const id = url.pathname.split("/")[3];
+      const { resolution, preview } = await req.json<any>();
+      
+      if (!resolution) {
+        return new Response("Missing resolution", { status: 400 });
+      }
+      
+      // Fetch contradiction
+      const item = this.sql.exec(
+        "SELECT * FROM contradiction_queue WHERE id = ? AND status = 'pending'",
+        id
+      ).one() as any;
+      
+      if (!item) {
+        return new Response("Contradiction not found or already resolved", { status: 404 });
+      }
+      
+      const newBelief = this.sql.exec(
+        "SELECT * FROM beliefs WHERE id = ?",
+        item.newBeliefId
+      ).one() as any;
+      
+      const conflictingBelief = this.sql.exec(
+        "SELECT * FROM beliefs WHERE id = ?",
+        item.conflictingBeliefId
+      ).one() as any;
+      
+      // Calculate belief deltas
+      const deltas: any = {
+        before: {
+          [item.newBeliefId]: newBelief?.current ? 'current' : 'not current',
+          [item.conflictingBeliefId]: conflictingBelief?.current ? 'current' : 'not current',
+        },
+        after: {} as any,
+      };
+      
+      switch (resolution) {
+        case 'keep_new':
+          deltas.after[item.newBeliefId] = 'current';
+          deltas.after[item.conflictingBeliefId] = 'not current';
+          break;
+        case 'keep_old':
+          deltas.after[item.newBeliefId] = 'not current';
+          deltas.after[item.conflictingBeliefId] = 'current';
+          break;
+        case 'negate':
+          deltas.after[item.newBeliefId] = 'not current';
+          deltas.after[item.conflictingBeliefId] = 'not current';
+          break;
+        case 'retract':
+          deltas.after[item.newBeliefId] = 'deleted';
+          deltas.after[item.conflictingBeliefId] = 'deleted';
+          break;
+        default:
+          return new Response("Invalid resolution", { status: 400 });
+      }
+      
+      // If preview mode, just return deltas
+      if (preview) {
+        return Response.json({ deltas, newBelief, conflictingBelief });
+      }
+      
+      // Apply resolution
+      const now = nowSec();
+      
+      switch (resolution) {
+        case 'keep_new':
+          this.sql.exec("UPDATE beliefs SET current = 0 WHERE id = ?", item.conflictingBeliefId);
+          this.sql.exec("UPDATE beliefs SET current = 1 WHERE id = ?", item.newBeliefId);
+          break;
+        case 'keep_old':
+          this.sql.exec("UPDATE beliefs SET current = 0 WHERE id = ?", item.newBeliefId);
+          this.sql.exec("UPDATE beliefs SET current = 1 WHERE id = ?", item.conflictingBeliefId);
+          break;
+        case 'negate':
+          this.sql.exec("UPDATE beliefs SET current = 0 WHERE id = ?", item.newBeliefId);
+          this.sql.exec("UPDATE beliefs SET current = 0 WHERE id = ?", item.conflictingBeliefId);
+          break;
+        case 'retract':
+          this.sql.exec("DELETE FROM beliefs WHERE id = ?", item.newBeliefId);
+          this.sql.exec("DELETE FROM beliefs WHERE id = ?", item.conflictingBeliefId);
+          break;
+      }
+      
+      // Mark contradiction as resolved
+      this.sql.exec(
+        "UPDATE contradiction_queue SET status = 'resolved', resolution = ?, resolvedAt = ? WHERE id = ?",
+        resolution,
+        now,
+        id
+      );
+      
+      // Broadcast update
+      this.broadcast({
+        type: 'contradiction_resolved',
+        contradictionId: id,
+        resolution,
+        timestamp: now,
+      });
+      
+      return Response.json({ ok: true, deltas });
+    }
+
+    // GET /api/timeline - unified event stream
+    if (req.method === "GET" && url.pathname === "/api/timeline") {
+      const agentId = url.searchParams.get("agent");
+      const from = parseInt(url.searchParams.get("from") || "0", 10);
+      const to = parseInt(url.searchParams.get("to") || String(nowSec() + 1000), 10);
+      
+      // Query messages
+      let messagesQuery = `SELECT id, type, src, dst, sentAt as timestamp, 'message' as eventType, contentJson as data FROM messages WHERE sentAt >= ? AND sentAt <= ?`;
+      const params: any[] = [from, to];
+      if (agentId) {
+        messagesQuery += ` AND (src = ? OR dst = ?)`;
+        params.push(agentId, agentId);
+      }
+      
+      const messages = this.sql.exec(messagesQuery, ...params).toArray();
+      
+      // Query belief events
+      let beliefQuery = `SELECT id, agentId, beliefId, action, timestamp, 'belief_event' as eventType FROM belief_events WHERE timestamp >= ? AND timestamp <= ?`;
+      const beliefParams: any[] = [from, to];
+      if (agentId) {
+        beliefQuery += ` AND agentId = ?`;
+        beliefParams.push(agentId);
+      }
+      
+      const beliefEvents = this.sql.exec(beliefQuery, ...beliefParams).toArray();
+      
+      // Query commitment events
+      let commitmentQuery = `SELECT id, agentId, commitmentId, fromStatus, toStatus, timestamp, 'commitment_event' as eventType FROM commitment_events WHERE timestamp >= ? AND timestamp <= ?`;
+      const commitmentParams: any[] = [from, to];
+      if (agentId) {
+        commitmentQuery += ` AND agentId = ?`;
+        commitmentParams.push(agentId);
+      }
+      
+      const commitmentEvents = this.sql.exec(commitmentQuery, ...commitmentParams).toArray();
+      
+      // Combine and sort
+      const events = [...messages, ...beliefEvents, ...commitmentEvents]
+        .sort((a: any, b: any) => a.timestamp - b.timestamp);
+      
+      return Response.json({ events });
+    }
+
     return new Response("DO not found", { status: 404 });
   }
 
@@ -451,6 +1020,38 @@ export class RuntimeDO extends DurableObject {
     if (nextDue.length === 0) return;
     const next = Math.min(...nextDue);
     await this.ctx.storage.setAlarm(next * 1000);
+  }
+
+  private initializeAssistant() {
+    const agentId = "assistant";
+    try {
+      const pc = new ProgramCompiler(agentId);
+      const spec = pc.compile(assistantProgram);
+      this.applyProgramSpec(agentId, spec, true, assistantProgram);
+      
+      // Add initial beliefs if specified
+      if (spec.initialBeliefs.length > 0) {
+        const ctx = this.agents.get(agentId);
+        if (ctx) {
+          const now = nowSec();
+          for (const beliefText of spec.initialBeliefs) {
+            // Insert initial beliefs directly
+            this.sql.exec(
+              `INSERT INTO beliefs (id, agentId, text, assertedAt, current, source)
+               VALUES (?, ?, ?, ?, 1, 'initial')`,
+              crypto.randomUUID(),
+              agentId,
+              beliefText,
+              now
+            );
+          }
+        }
+      }
+    } catch (err) {
+      console.error("Failed to initialize assistant with DSL program:", err);
+      // Fallback: create assistant with empty rules
+      this.ensureAgent(agentId, { rules: [] });
+    }
   }
 
   private async installProgram(
@@ -472,7 +1073,7 @@ export class RuntimeDO extends DurableObject {
       const caps = new ScopedCapabilityRegistry(this.globalCaps, profile);
       const beliefs = new BeliefStore(this.oracle, agentId, this.sql);
       const commitments = new CommitmentLedger(this.sql, agentId);
-      const rules = opts?.rules ?? [new SimpleInformRule()];
+      const rules = opts?.rules ?? [];
       const agent = new Agent(
         agentId,
         this.bus,
@@ -489,7 +1090,6 @@ export class RuntimeDO extends DurableObject {
         profile,
       };
       this.agents.set(agentId, ctx);
-      this.bus.registerAgent(agentId);
       if (!opts?.skipPersist) this.saveAgent(agentId, profile);
     } else if (opts?.rules) {
       ctx.agent.rules = opts.rules;
@@ -521,10 +1121,47 @@ export class RuntimeDO extends DurableObject {
     await this.scheduleNextAlarm();
   }
 
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+    try {
+      if (typeof message === "string") {
+        const data = JSON.parse(message);
+        // Handle client messages if needed (e.g., subscribe to specific agents)
+        if (data.type === "ping") {
+          ws.send(JSON.stringify({ type: "pong" }));
+        }
+      }
+    } catch (err) {
+      console.error("WebSocket message error:", err);
+    }
+  }
+
+  async webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean) {
+    this.wsConnections.delete(ws);
+    ws.close(code, reason);
+  }
+
+  private broadcast(event: any) {
+    const message = JSON.stringify(event);
+    for (const ws of this.wsConnections) {
+      try {
+        ws.send(message);
+      } catch (err) {
+        console.error("WebSocket broadcast error:", err);
+        this.wsConnections.delete(ws);
+      }
+    }
+  }
+
   private async tick() {
     const now = nowSec();
     for (const [agentId, ctx] of this.agents) {
       const inbox = this.bus.drainInbox(agentId, 512);
+      
+      // Broadcast inbox messages
+      for (const msg of inbox) {
+        this.broadcast({ type: "message", data: msg });
+      }
+      
       await ctx.agent.assimilateInbox(inbox);
       await ctx.agent.applyRules(inbox, now);
       await ctx.agent.executeDue(now);
@@ -535,31 +1172,90 @@ export class RuntimeDO extends DurableObject {
   private async callLLMOrEcho(text: string): Promise<string> {
     return "a";
   }
-}
 
-/* =========================
- * Rules
- * ========================= */
-
-// Program rule: whenever the assistant receives an INFORM from anyone,
-// call DO("respond") and INFORM the user with the reply.
-// (This is your “program”. Expand by adding more rules.)
-class SimpleInformRule extends CommitRule {
-  async evaluate(agent: Agent, ctx: RuleContext): Promise<Action[]> {
-    const actions: Action[] = [];
-    for (const m of ctx.inbox) {
-      if (m.type !== "INFORM") continue;
-      const doAct: DoAction = {
-        kind: "DO",
-        name: "respond",
-        args: { to: m.src, text: (m.content as InformContent).factText },
-        t: nowSec(),
-      };
-      // We’ll let the capability itself send the INFORM (keeps example short).
-      actions.push(doAct);
+  private async dryRunAction(agentId: string, action: Action): Promise<{
+    wouldCommit: boolean;
+    reason: string;
+    capableResult?: 'T' | 'F' | 'U';
+    conflicts?: Commitment[];
+    actionHash?: string;
+  }> {
+    const ctx = this.agents.get(agentId);
+    if (!ctx) {
+      return { wouldCommit: false, reason: "Agent not found" };
     }
-    return actions;
+
+    const hash = actionHash(action);
+
+    // Check if it's a DO action - needs capability check
+    if (action.kind === "DO") {
+      const cap = ctx.caps.get(action.name);
+      if (!cap) {
+        return {
+          wouldCommit: false,
+          reason: `Capability '${action.name}' not found`,
+          actionHash: hash,
+        };
+      }
+
+      // Check precondition if exists
+      if (cap.precond) {
+        const result = await ctx.agent.evalMental(cap.precond);
+        if (result !== "T") {
+          return {
+            wouldCommit: false,
+            reason: `Capability precondition failed: ${result}`,
+            capableResult: result,
+            actionHash: hash,
+          };
+        }
+      }
+    }
+
+    // Check for REFRAIN conflicts
+    if (action.kind !== "REFRAIN") {
+      const existingCommitments = ctx.commitments.byHash(hash);
+      const refrainConflicts = existingCommitments.filter(c => c.payload.kind === "REFRAIN");
+      if (refrainConflicts.length > 0) {
+        return {
+          wouldCommit: false,
+          reason: "Action conflicts with existing REFRAIN commitment",
+          conflicts: refrainConflicts,
+          actionHash: hash,
+        };
+      }
+    }
+
+    // Check for action vs REFRAIN conflict
+    if (action.kind === "REFRAIN") {
+      const existingCommitments = ctx.commitments.byHash(hash);
+      const actionConflicts = existingCommitments.filter(c => c.payload.kind !== "REFRAIN");
+      if (actionConflicts.length > 0) {
+        return {
+          wouldCommit: false,
+          reason: "REFRAIN conflicts with existing action commitment",
+          conflicts: actionConflicts,
+          actionHash: hash,
+        };
+      }
+    }
+
+    // Check for CMT in mental conditions (would prevent if action is already committed)
+    // This is implicit - just informational
+    const existingCommitments = ctx.commitments.byHash(hash);
+    if (existingCommitments.length > 0 && action.kind !== "REFRAIN") {
+      return {
+        wouldCommit: true,
+        reason: "Would commit (note: action already has pending commitments)",
+        conflicts: existingCommitments,
+        actionHash: hash,
+      };
+    }
+
+    return {
+      wouldCommit: true,
+      reason: "Would commit successfully",
+      actionHash: hash,
+    };
   }
 }
-
-// Conversation binding handled per-tick on Agent (tracks last inbox conversation id).

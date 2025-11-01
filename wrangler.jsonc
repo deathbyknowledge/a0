@@ -8,6 +8,11 @@
     "enable_nodejs_http_modules",
     "enable_nodejs_perf_hooks_module",
   ],
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
   "rules": [
     {
       "type": "Text",

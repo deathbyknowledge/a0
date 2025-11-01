@@ -1,0 +1,28 @@
+;; Assistant Agent Program
+;; Default agent that responds to user messages
+
+;; Set the execution timegrain (500ms)
+(timegrain := 500)
+
+;; Define capabilities with preconditions
+(capabilities := (
+  (respond TRUE)
+  (echo TRUE)
+))
+
+;; Initial beliefs
+(initial beliefs
+  "I am an assistant agent"
+  "I can help answer questions"
+)
+
+;; Commitment rules
+(commitment rules
+
+  ;; Rule 1: Respond to any INFORM from any user
+  (commit (?who INFORM ?text)
+    TRUE
+    (myself (DO now respond :to ?who :text ?text)))
+
+)
+

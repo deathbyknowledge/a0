@@ -33,6 +33,8 @@ describe('runtime integration (workers pool)', () => {
 
   it('allows installing programs per agent and routing chats to them', async () => {
     const agentId = 'helper';
+    const workspaceId = 'test-workspace';
+    const conversationId = 'conv-e2e-helper';
     const program = `
       (commit (?who INFORM ?text)
         TRUE
@@ -41,7 +43,7 @@ describe('runtime integration (workers pool)', () => {
     const progRes = await SELF.fetch('http://e2e.local/api/program', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ agentId, text: program, conversationId: 'conv-e2e-helper' }),
+      body: JSON.stringify({ agentId, text: program, workspace: workspaceId }),
     });
     if (!progRes.ok) {
       const text = await progRes.text();
@@ -50,11 +52,10 @@ describe('runtime integration (workers pool)', () => {
     const progJson = await progRes.json<any>();
     expect(progJson.ok).toBe(true);
 
-    const conversationId = 'conv-e2e-helper';
     const chatRes = await SELF.fetch('http://e2e.local/api/chat', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ conversationId, userId: 'user', text: 'ping', agentId }),
+      body: JSON.stringify({ conversationId, userId: 'user', text: 'ping', agentId, workspace: workspaceId }),
     });
     if (!chatRes.ok) {
       const text = await chatRes.text();
@@ -63,7 +64,7 @@ describe('runtime integration (workers pool)', () => {
     const chatJson = await chatRes.json<any>();
     expect(chatJson.ok).toBe(true);
 
-    const messagesRes = await SELF.fetch(`http://e2e.local/api/chat?conversation=${encodeURIComponent(conversationId)}`);
+    const messagesRes = await SELF.fetch(`http://e2e.local/api/chat?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspaceId)}`);
     if (!messagesRes.ok) {
       const text = await messagesRes.text();
       throw new Error(`GET /api/chat failed: ${messagesRes.status} ${text}`);
@@ -75,7 +76,7 @@ describe('runtime integration (workers pool)', () => {
     expect(last.src).toBe(agentId);
     expect(last.content?.factText).toBe('hardcoded text!');
 
-    const agentsRes = await SELF.fetch(`http://e2e.local/api/agents?conversation=${encodeURIComponent(conversationId)}`);
+    const agentsRes = await SELF.fetch(`http://e2e.local/api/agents?workspace=${encodeURIComponent(workspaceId)}`);
     if (!agentsRes.ok) {
       const text = await agentsRes.text();
       throw new Error(`GET /api/agents failed: ${agentsRes.status} ${text}`);
