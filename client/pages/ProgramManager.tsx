@@ -7,6 +7,8 @@ function ProgramManager() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [editingAgent, setEditingAgent] = useState<string | null>(null);
+  const [creatingNew, setCreatingNew] = useState(false);
+  const [newAgentId, setNewAgentId] = useState('');
   const [programText, setProgramText] = useState('');
   const [previewData, setPreviewData] = useState<any>(null);
   const [showBanner, setShowBanner] = useState(false);
@@ -37,6 +39,20 @@ function ProgramManager() {
     },
   });
 
+  // Create agent mutation
+  const createMutation = useMutation({
+    mutationFn: (data: { id: string; programSource: string }) => api.agents.create(data),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['agents'] });
+      setShowBanner(true);
+      setCreatingNew(false);
+      setNewAgentId('');
+      setProgramText('');
+      setPreviewData(null);
+      setTimeout(() => setShowBanner(false), 5000);
+    },
+  });
+
   const handleEditProgram = async (agentId: string) => {
     // Fetch current program
     try {
@@ -58,6 +74,29 @@ function ProgramManager() {
   const handleInstall = () => {
     if (!editingAgent) return;
     installMutation.mutate({ agentId: editingAgent, text: programText });
+  };
+
+  const handleCreateNew = () => {
+    setCreatingNew(true);
+    setProgramText(`; New Agent Program
+(timegrain := 500)
+(capabilities := (respond TRUE))
+
+(commit (?who INFORM ?text)
+  TRUE
+  (myself (DO now respond :to ?who :text ?text))
+)`);
+    setPreviewData(null);
+  };
+
+  const handleCreateAgent = () => {
+    if (!newAgentId || !programText) return;
+    createMutation.mutate({ id: newAgentId, programSource: programText });
+  };
+
+  const handlePreviewNew = () => {
+    if (!newAgentId) return;
+    previewMutation.mutate({ agentId: newAgentId, text: programText });
   };
 
   return (
@@ -98,6 +137,15 @@ function ProgramManager() {
           </button>
         </div>
       )}
+
+      <div style={{ marginBottom: '1rem' }}>
+        <button
+          className="button"
+          onClick={handleCreateNew}
+        >
+          + Create New Agent
+        </button>
+      </div>
 
       <div className="card">
         {isLoading ? (
@@ -272,6 +320,134 @@ function ProgramManager() {
                 disabled={installMutation.isPending || !programText}
               >
                 {installMutation.isPending ? 'Installing...' : 'Install Program'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Create New Agent Modal */}
+      {creatingNew && (
+        <div
+          style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            background: 'rgba(0, 0, 0, 0.7)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1000,
+            padding: '1rem',
+          }}
+          onClick={() => {
+            setCreatingNew(false);
+            setNewAgentId('');
+            setPreviewData(null);
+          }}
+        >
+          <div
+            className="card"
+            style={{ maxWidth: '900px', width: '100%', maxHeight: '90vh', overflow: 'auto' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 style={{ marginBottom: '1rem' }}>Create New Agent</h3>
+
+            <div style={{ marginBottom: '1rem' }}>
+              <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem', fontWeight: 500 }}>
+                Agent ID
+              </label>
+              <input
+                type="text"
+                className="input"
+                value={newAgentId}
+                onChange={(e) => setNewAgentId(e.target.value)}
+                placeholder="e.g., helper, researcher, scheduler"
+                style={{ width: '100%' }}
+              />
+            </div>
+
+            <div style={{ marginBottom: '1rem' }}>
+              <label style={{ display: 'block', marginBottom: '0.5rem', fontSize: '0.875rem', fontWeight: 500 }}>
+                Program Source (DSL)
+              </label>
+              <textarea
+                className="input"
+                value={programText}
+                onChange={(e) => setProgramText(e.target.value)}
+                rows={15}
+                style={{ width: '100%', fontFamily: 'monospace', fontSize: '0.875rem' }}
+                placeholder="(commit ...)"
+              />
+            </div>
+
+            {previewData && (
+              <div style={{ marginBottom: '1rem' }}>
+                <h4 style={{ marginBottom: '0.75rem' }}>Preview Program</h4>
+
+                {/* Timegrain */}
+                <div style={{ marginBottom: '1rem', padding: '0.75rem', background: '#3b82f620', borderRadius: '0.375rem' }}>
+                  <strong>Timegrain:</strong> {previewData.newSpec.timegrainMs}ms
+                </div>
+
+                {/* Rules */}
+                {previewData.newSpec.rules.length > 0 && (
+                  <div style={{ marginBottom: '1rem' }}>
+                    <div style={{ fontSize: '0.875rem', fontWeight: 600, marginBottom: '0.5rem' }}>Rules:</div>
+                    <div style={{ color: '#10b981' }}>
+                      {previewData.newSpec.rules.length} rule(s) defined
+                    </div>
+                  </div>
+                )}
+
+                {/* Capabilities */}
+                {previewData.newSpec.capabilityDefs.length > 0 && (
+                  <div style={{ marginBottom: '1rem' }}>
+                    <div style={{ fontSize: '0.875rem', fontWeight: 600, marginBottom: '0.5rem' }}>Capabilities:</div>
+                    <div style={{ color: '#10b981' }}>
+                      {previewData.newSpec.capabilityDefs.map((c: any) => c.name).join(', ')}
+                    </div>
+                  </div>
+                )}
+
+                {/* Initial Beliefs */}
+                {previewData.newSpec.initialBeliefs.length > 0 && (
+                  <div>
+                    <div style={{ fontSize: '0.875rem', fontWeight: 600, marginBottom: '0.5rem' }}>Initial Beliefs:</div>
+                    <div style={{ color: '#10b981' }}>
+                      {previewData.newSpec.initialBeliefs.length} belief(s)
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'flex-end' }}>
+              <button
+                className="button secondary"
+                onClick={() => {
+                  setCreatingNew(false);
+                  setNewAgentId('');
+                  setPreviewData(null);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                className="button secondary"
+                onClick={handlePreviewNew}
+                disabled={previewMutation.isPending || !newAgentId || !programText}
+              >
+                {previewMutation.isPending ? 'Previewing...' : 'Preview Program'}
+              </button>
+              <button
+                className="button"
+                onClick={handleCreateAgent}
+                disabled={createMutation.isPending || !newAgentId || !programText}
+              >
+                {createMutation.isPending ? 'Creating...' : 'Create Agent'}
               </button>
             </div>
           </div>

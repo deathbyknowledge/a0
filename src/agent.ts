@@ -163,6 +163,17 @@ export class Agent {
         if (!cap) throw new Error(`unknown capability: ${a.name}`);
         if (cap.precond) {
           const v = await this.evalMental(cap.precond);
+          try {
+            (this.bus?.sql as SqlStorage)?.exec?.(
+              `INSERT INTO capability_checks (id, agentId, capabilityName, timestamp, result)
+               VALUES (?, ?, ?, ?, ?)`,
+              crypto.randomUUID(),
+              this.id,
+              a.name,
+              now,
+              v
+            );
+          } catch {}
           if (v !== "T") return; // skip silently; in AGENT-0, IF/precond gate execution
         }
         await cap.exec(this, a.args);

@@ -13,9 +13,9 @@ export type RerankFn = (
 export type RerankResult = { id: number; score: number };
 
 // Helpers
-const toBlob = (v: number[]) => Buffer.from(new Float32Array(v).buffer);
-const fromBlob = (b: Buffer) =>
-  new Float32Array(b.buffer, b.byteOffset, b.byteLength / 4);
+const toBlob = (v: number[]) => new Float32Array(v).buffer;
+const fromBlob = (b: ArrayBuffer) =>
+  new Float32Array(b);
 
 // TODO: move this to a config or at least don't YOLO it
 const autoHnsw = (size: number): HNSW => {
@@ -91,7 +91,8 @@ export class IdentityDiskMemory implements IdentityDisk {
   }
 
   *dump() {
-    if (!this.hnsw) throw new Error("IdentityDisk not initialized");
+    // On first load there is nothing to dump yet
+    if (!this.hnsw) return;
 
     for (const [id, entry] of Object.entries(this.memory)) {
       const node = this.hnsw.nodes.get(Number(id));
@@ -210,7 +211,7 @@ export class IdentityDiskSqlite implements IdentityDisk {
       const meta = r.extra ? JSON.parse(r.extra) : undefined;
       yield {
         id: r.id,
-        vector: fromBlob(Buffer.from(r.embedding)),
+        vector: fromBlob(r.embedding),
         entry: { content: r.content, extra: meta }
       };
     }

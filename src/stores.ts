@@ -18,7 +18,8 @@ export class BeliefStore {
     private oracle: LlmBeliefOracle,
     private agentId: string,
     private sql?: SqlStorage
-  ) {}
+  ) {
+  }
 
   async addGullibleFromInform(msg: Message): Promise<Belief> {
     if (msg.type !== "INFORM") throw new Error("not INFORM");
