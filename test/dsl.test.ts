@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseSExpr, ProgramCompiler, DslCommitRule } from '../src/dsl';
+import { parseSExpr, ProgramCompiler, DslCommitRule, evaluateTimeExpr } from '../src/dsl';
 import type { Message } from '../src/types';
 
 describe('dsl parsing', () => {
@@ -84,6 +84,89 @@ describe('dsl compilation', () => {
     expect(spec.capabilityDefs[0].precond?.kind).toBe('B');
     expect(spec.capabilityDefs[1].name).toBe('echo');
     expect(spec.capabilityDefs[1].precond?.kind).toBe('TRUE');
+  });
+
+  it('compiles llm-sampling flag', () => {
+    const prog1 = `(llm-sampling := true)`;
+    const pc1 = new ProgramCompiler('assistant');
+    const spec1 = pc1.compile(prog1);
+    expect(spec1.llmSamplingEnabled).toBe(true);
+
+    const prog2 = `(llm-sampling := false)`;
+    const pc2 = new ProgramCompiler('assistant');
+    const spec2 = pc2.compile(prog2);
+    expect(spec2.llmSamplingEnabled).toBe(false);
+
+    const prog3 = `(timegrain := 500)`;
+    const pc3 = new ProgramCompiler('assistant');
+    const spec3 = pc3.compile(prog3);
+    expect(spec3.llmSamplingEnabled).toBe(false); // default false
+  });
+});
+
+describe('dsl time arithmetic', () => {
+  it('evaluates (+ now N)', () => {
+    const now = 1730724000;
+    const expr = ['+', 'now', 5];
+    expect(evaluateTimeExpr(expr, now)).toBe(1730724005);
+  });
+
+  it('evaluates (- now N)', () => {
+    const now = 1730724000;
+    const expr = ['-', 'now', 10];
+    expect(evaluateTimeExpr(expr, now)).toBe(1730723990);
+  });
+
+  it('evaluates (+ timestamp N)', () => {
+    const now = 1730724000;
+    const expr = ['+', 1730720000, 100];
+    expect(evaluateTimeExpr(expr, now)).toBe(1730720100);
+  });
+
+  it('evaluates (- timestamp N)', () => {
+    const now = 1730724000;
+    const expr = ['-', 1730720000, 50];
+    expect(evaluateTimeExpr(expr, now)).toBe(1730719950);
+  });
+
+  it('handles plain numbers', () => {
+    const now = 1730724000;
+    expect(evaluateTimeExpr(1730720000, now)).toBe(1730720000);
+  });
+
+  it('handles "now" string', () => {
+    const now = 1730724000;
+    expect(evaluateTimeExpr('now', now)).toBe(1730724000);
+  });
+
+  it('handles undefined', () => {
+    const now = 1730724000;
+    expect(evaluateTimeExpr(undefined, now)).toBe(1730724000);
+  });
+
+  it('compiles actions with time arithmetic', async () => {
+    const pc = new ProgramCompiler('assistant');
+    const spec = pc.compile(`
+      (commit (?who INFORM ?text) TRUE 
+        (planner (INFORM (+ now 5) ?who ?text)))
+    `);
+    const rule = new DslCommitRule(spec.rules[0]);
+    const inbox: Message[] = [{
+      id: 1,
+      type: 'INFORM',
+      src: 'user',
+      dst: 'assistant',
+      sentAt: 1730724000,
+      conversationId: 'test',
+      content: { kind: 'INFORM', factText: 'hello' }
+    }];
+    const mockAgent = {
+      evalMental: async () => 'T' as const
+    };
+    const actions = await rule.evaluate(mockAgent, { inbox: inbox as any, beliefs: [], now: 1730724000 });
+    expect(actions.length).toBe(1);
+    expect(actions[0].kind).toBe('INFORM');
+    expect(actions[0].t).toBe(1730724005); // now + 5
   });
 });
 

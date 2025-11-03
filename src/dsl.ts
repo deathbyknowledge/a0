@@ -70,9 +70,44 @@ export function parseSExpr(src: string): S[] {
 /* === Runtime domain types (import these from your lib if you split files) === */
 export interface CompiledProgram {
   timegrainMs: number;
+  llmSamplingEnabled: boolean;
   capabilityDefs: { name: string; precond?: MentalCondition }[];
   initialBeliefs: string[];
   rules: DslCommitRuleSpec[];
+}
+
+/**
+ * Evaluate time arithmetic expressions at runtime.
+ * Supports: (+ now 5), (- now 10), (+ 1730724000 100), etc.
+ */
+export function evaluateTimeExpr(expr: S | undefined, now: number): number | undefined {
+  if (expr === undefined) return now;
+  if (typeof expr === "number") return expr;
+  if (!Array.isArray(expr)) {
+    const s = String(expr);
+    if (s === "now") return now;
+    if (/^\d+$/.test(s)) return Number(s);
+    return now;
+  }
+  
+  // Handle arithmetic: ["+", "now", 5] or ["-", 1730724000, 10]
+  const [op, left, right] = expr as [S, S, S];
+  const opStr = String(op);
+  
+  const leftVal = typeof left === "number" ? left 
+    : String(left) === "now" ? now 
+    : typeof left === "string" && /^\d+$/.test(left) ? Number(left)
+    : now;
+  
+  const rightVal = typeof right === "number" ? right 
+    : String(right) === "now" ? now 
+    : typeof right === "string" && /^\d+$/.test(right) ? Number(right)
+    : 0;
+  
+  if (opStr === "+") return leftVal + rightVal;
+  if (opStr === "-") return leftVal - rightVal;
+  
+  return now; // fallback
 }
 
 export interface DslCommitRuleSpec {
@@ -90,6 +125,7 @@ export class ProgramCompiler {
   compile(text: string): CompiledProgram {
     const sexprs = parseSExpr(text);
     let timegrainMs = 500;
+    let llmSamplingEnabled = false;
     const capabilityDefs: { name: string; precond?: MentalCondition }[] = [];
     const initialBeliefs: string[] = [];
     const rules: DslCommitRuleSpec[] = [];
@@ -102,6 +138,11 @@ export class ProgramCompiler {
         timegrainMs = Number(
           Array.isArray(form[2]) ? form[2][0] : (form[2] ?? form[1])
         );
+      } else if (head === "LLM-SAMPLING" || head === "LLM-SAMPLING:=") {
+        const hasAssign = String(form[1]).toUpperCase() === ":=";
+        const value = hasAssign ? form[2] : form[1];
+        const valStr = String(value).toUpperCase();
+        llmSamplingEnabled = valStr === "TRUE" || valStr === "T" || valStr === "1";
       } else if (head === "CAPABILITIES" || head === "CAPABILITIES:=") {
         const hasAssign = String(form[1]).toUpperCase() === ":=";
         const body = (hasAssign ? form.slice(2) : form.slice(1)) as S[];
@@ -135,7 +176,7 @@ export class ProgramCompiler {
       }
     }
 
-    return { timegrainMs, capabilityDefs, initialBeliefs, rules };
+    return { timegrainMs, llmSamplingEnabled, capabilityDefs, initialBeliefs, rules };
   }
 
   private parseCommitRule(form: S): DslCommitRuleSpec {
@@ -267,6 +308,11 @@ export class ProgramCompiler {
   private resolveTime(t: S): number | undefined {
     if (t === undefined) return undefined;
     if (typeof t === "number") return t;
+    if (Array.isArray(t)) {
+      // Time arithmetic: (+ now 5), (- 1730724000 10), etc.
+      // Return as-is, will be evaluated later with actual 'now' value
+      return t as any; // Special marker for runtime evaluation
+    }
     const s = String(t);
     if (s === "now") return undefined; // filled at instantiation time
     if (/^\d+$/.test(s)) return Number(s);
@@ -464,47 +510,57 @@ export class DslCommitRule {
     env: Record<string, string>,
     now?: number
   ): Action {
+    const evalTime = (t: any): number | undefined => {
+      if (t === undefined) return now;
+      if (typeof t === "number") return t;
+      if (Array.isArray(t) && now !== undefined) {
+        // Time arithmetic expression
+        return evaluateTimeExpr(t, now);
+      }
+      return t ?? now;
+    };
+
     switch (a.kind) {
       case "INFORM":
         return {
           kind: "INFORM",
           to: this.substStr(a.to, env),
           factText: this.substStr(a.factText, env),
-          t: a.t ?? now
+          t: evalTime(a.t)
         };
       case "REQUEST":
         return {
           kind: "REQUEST",
           to: this.substStr(a.to, env),
           action: this.substAction(a.action, env, now),
-          t: a.t ?? now
+          t: evalTime(a.t)
         };
       case "UNREQUEST":
         return {
           kind: "UNREQUEST",
           to: this.substStr(a.to, env),
           action: this.substAction(a.action, env, now),
-          t: a.t ?? now
+          t: evalTime(a.t)
         };
       case "DO":
         return {
           kind: "DO",
           name: a.name,
           args: this.substObj(a.args, env),
-          t: a.t ?? now
+          t: evalTime(a.t)
         };
       case "REFRAIN":
         return {
           kind: "REFRAIN",
           action: this.substAction(a.action, env, now),
-          t: a.t ?? now
+          t: evalTime(a.t)
         };
       case "IF":
         return {
           kind: "IF",
           cond: this.substCond(a.cond, env),
           action: this.substAction(a.action, env, now),
-          t: a.t ?? now
+          t: evalTime(a.t)
         };
     }
   }

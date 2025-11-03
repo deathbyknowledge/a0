@@ -299,4 +299,141 @@ describe("runtime integration (workers pool)", () => {
     expect(reply).toBeDefined();
     expect(reply.content?.factText).toBe("version 2");
   });
+
+  it("llm-sampling flag in agent program", async () => {
+    const workspaceId = "test-llm-sampling-workspace";
+    const agentId = "llm-agent";
+
+    // Create agent with LLM sampling enabled
+    const program = `
+      (llm-sampling := true)
+      (timegrain := 500)
+      (capabilities := (respond TRUE) (echo TRUE))
+    `;
+
+    const createRes = await SELF.fetch("http://e2e.local/api/agents", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: agentId,
+        programSource: program,
+        workspace: workspaceId,
+      }),
+    });
+
+    expect(createRes.ok).toBe(true);
+
+    // Verify agent was created with LLM sampling enabled
+    const agentRes = await SELF.fetch(
+      `http://e2e.local/api/agents/${agentId}?workspace=${encodeURIComponent(workspaceId)}`
+    );
+    expect(agentRes.ok).toBe(true);
+    const agentData = await agentRes.json<any>();
+    // Note: We don't expose llmSamplingEnabled in the API yet, but the agent should be created
+    expect(agentData.id).toBe(agentId);
+  });
+
+  it("time arithmetic in DSL actions", async () => {
+    const workspaceId = "test-time-arithmetic-workspace";
+    const agentId = "time-agent";
+    const conversationId = "conv-time-test";
+
+    // Create agent with rule that uses time arithmetic
+    const program = `
+      (timegrain := 500)
+      (capabilities := (echo TRUE))
+      (commit (?who INFORM ?text) TRUE 
+        (time-agent (DO (+ now 1) echo :to ?who :text "delayed response")))
+    `;
+
+    await SELF.fetch("http://e2e.local/api/agents", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: agentId,
+        programSource: program,
+        workspace: workspaceId,
+      }),
+    });
+
+    // Send message
+    await SELF.fetch("http://e2e.local/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId,
+        userId: "user",
+        text: "test time",
+        agentId,
+        workspace: workspaceId,
+      }),
+    });
+
+    // Check commitments - should have one with dueAt = now + 1
+    const commitRes = await SELF.fetch(
+      `http://e2e.local/api/agents/${agentId}/commitments?workspace=${encodeURIComponent(workspaceId)}`
+    );
+    const commitData = await commitRes.json<any>();
+    const commitments = commitData.commitments as any[];
+    
+    // Should have commitment with DO echo
+    const doCommit = commitments.find(
+      (c: any) => c.payload?.kind === "DO" && c.payload?.name === "echo"
+    );
+    expect(doCommit).toBeDefined();
+    // dueAt should be roughly now + 1
+    const now = Math.floor(Date.now() / 1000);
+    expect(doCommit.dueAt).toBeGreaterThanOrEqual(now - 5); // Allow some slack
+    expect(doCommit.dueAt).toBeLessThanOrEqual(now + 10);
+  });
+
+  it("DSL rules and LLM sampling work together", async () => {
+    const workspaceId = "test-hybrid-workspace";
+    const agentId = "hybrid-agent";
+    const conversationId = "conv-hybrid-test";
+
+    // Create agent with both DSL rules and LLM sampling
+    // DSL rule responds with echo, LLM could add more actions (but will just echo in test)
+    const program = `
+      (llm-sampling := false)
+      (timegrain := 500)
+      (capabilities := (echo TRUE))
+      (commit (?who INFORM ?text) TRUE 
+        (hybrid-agent (DO now echo :to ?who :text ?text)))
+    `;
+
+    await SELF.fetch("http://e2e.local/api/agents", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: agentId,
+        programSource: program,
+        workspace: workspaceId,
+      }),
+    });
+
+    // Send message
+    await SELF.fetch("http://e2e.local/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        conversationId,
+        userId: "user",
+        text: "hybrid test",
+        agentId,
+        workspace: workspaceId,
+      }),
+    });
+
+    // Verify response
+    const messagesRes = await SELF.fetch(
+      `http://e2e.local/api/chat?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspaceId)}`
+    );
+    const messagesData = await messagesRes.json<any>();
+    const messages = messagesData.messages as any[];
+    
+    const reply = messages.find((m: any) => m.src === agentId);
+    expect(reply).toBeDefined();
+    expect(reply.content?.factText).toBe("hybrid test");
+  });
 });

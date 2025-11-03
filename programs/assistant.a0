@@ -4,6 +4,10 @@
 ;; Set the execution timegrain (500ms)
 (timegrain := 500)
 
+;; Enable LLM sampling (optional - set to true to use LLM-based reasoning)
+;; When enabled, agent will sample LLM after receiving messages and executing tools
+;; (llm-sampling := false)
+
 ;; Define capabilities with preconditions
 (capabilities := (
   (respond TRUE)
@@ -23,6 +27,13 @@
   (commit (?who INFORM ?text)
     TRUE
     (myself (DO now respond :to ?who :text ?text)))
+
+    
+    ;; On any user INFORM, let the assistant plan
+    ;; (commit
+    ;;  (?who INFORM ?text)
+    ;;  TRUE
+    ;;  (assistant (DO now plan :who ?who :text ?text)))
 
 )
 

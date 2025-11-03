@@ -10,18 +10,298 @@ import type {
 import { actionHash } from "./utils";
 import type { DslEngine} from "./engine";
 import type { BeliefStore, CommitmentLedger } from "./stores";
+import { parseSExpr, ProgramCompiler, evaluateTimeExpr } from "./dsl";
+import promptTemplate from "./prompts";
+import type { ScopedCapabilityRegistry } from "./runtime";
 
 export class Agent {
   public lastTickAt = 0;
   public program?: { engine: DslEngine }; // DslEngine; set by runtime
   public currentConversationId?: string; // Temporarily set during execution for legacy capabilities
+  public llmSamplingEnabled = false; // Set by runtime from profile
   constructor(
     public readonly id: string,
     public readonly bus: any,
     public readonly beliefs: BeliefStore,
     public readonly commitments: CommitmentLedger,
-    public readonly caps: any
+    public readonly caps: ScopedCapabilityRegistry
   ) {}
+
+  /**
+   * Build prompt from template with current agent state
+   */
+  buildPrompt(opts: {
+    now: number;
+    timegrainSec: number;
+    inbox: Message[];
+    agentsDirectory: Map<string, string[]>;
+  }): string {
+    const { now, timegrainSec, inbox, agentsDirectory } = opts;
+    
+    // Format beliefs
+    const beliefs = this.beliefs.allCurrent();
+    const beliefsTxt = beliefs.length > 0
+      ? beliefs.map(b => `- ${b.text}${b.aboutTime ? ` @t=${b.aboutTime}` : ""}`).join("\n")
+      : "(none)";
+    
+    // Format commitments
+    const commitments = this.commitments.pending();
+    const commitmentsTxt = commitments.length > 0
+      ? commitments.map(c => {
+          const action = JSON.stringify(c.payload);
+          return `- due=${c.dueAt} :: ${action}`;
+        }).join("\n")
+      : "(none)";
+    
+    // Format capabilities (private actions)
+    const caps = this.caps.allowed();
+    const capsTxt = caps.length > 0
+      ? caps.map(name => {
+          const cap = this.caps.get(name);
+          const precond = cap?.precond ? ` IF ${JSON.stringify(cap.precond)}` : "";
+          return `- (DO t ${name}(...))${precond}`;
+        }).join("\n")
+      : "(none)";
+    
+    // Format agents directory
+    const agentsDirTxt = [...agentsDirectory.entries()]
+      .filter(([id]) => id !== this.id) // exclude self
+      .map(([id, caps]) => `- ${id}: ${caps.join(", ") || "(no capabilities)"}`)
+      .join("\n") || "(no other agents)";
+    
+    // Format incoming messages
+    const inboxTxt = inbox.length > 0
+      ? inbox.map(m => {
+          const content = m.type === "INFORM" 
+            ? (m.content as any).factText 
+            : JSON.stringify(m.content);
+          return `- (${m.src} ${m.type} ${content})`;
+        }).join("\n")
+      : "(none)";
+    
+    // Replace placeholders
+    return promptTemplate
+      .replace(/\{\{AGENT_NAME\}\}/g, this.id)
+      .replace(/\{\{NOW_ISO\}\}/g, String(now))
+      .replace(/\{\{TIMEGRAIN_SECONDS\}\}/g, String(timegrainSec))
+      .replace(/\{\{BELIEFS_BLOCK\}\}/g, beliefsTxt)
+      .replace(/\{\{COMMITMENTS_BLOCK\}\}/g, commitmentsTxt)
+      .replace(/\{\{CAPABILITIES_BLOCK\}\}/g, capsTxt)
+      .replace(/\{\{AGENTS_DIRECTORY_BLOCK\}\}/g, agentsDirTxt)
+      .replace(/\{\{INCOMING_MESSAGES_BLOCK\}\}/g, inboxTxt)
+      .replace(/\{\{PRIVATE_ACTION\}\}/g, caps.length > 0 ? caps[0] : "noop");
+  }
+
+  /**
+   * Parse Agent-0 text output from LLM into typed Actions
+   */
+  parseAgent0Text(text: string, now: number): Action[] {
+    const actions: Action[] = [];
+    const lines = text.split("\n").map(l => l.trim()).filter(l => l && !l.startsWith(";"));
+    
+    for (const line of lines) {
+      try {
+        const sexprs = parseSExpr(line);
+        if (sexprs.length === 0) continue;
+        
+        for (const sexpr of sexprs) {
+          if (!Array.isArray(sexpr)) continue;
+          
+          const action = this.parseActionSExpr(sexpr, now);
+          if (action) {
+            // Check for termination
+            if (action.kind === "DO" && action.name === "noop") {
+              return actions; // Stop parsing at (DO now noop)
+            }
+            actions.push(action);
+          }
+        }
+      } catch (err) {
+        // Log and skip malformed lines
+        console.warn(`Failed to parse line: ${line}`, err);
+      }
+    }
+    
+    return actions;
+  }
+
+  /**
+   * Parse a single S-expression into an Action
+   */
+  private parseActionSExpr(sexpr: any, now: number): Action | null {
+    if (!Array.isArray(sexpr)) return null;
+    
+    const kind = String(sexpr[0]).toUpperCase();
+    
+    try {
+      switch (kind) {
+        case "INFORM": {
+          const [, t, to, ...textParts] = sexpr;
+          return {
+            kind: "INFORM",
+            to: String(to),
+            factText: textParts.map(String).join(" "),
+            t: this.resolveTimeExpr(t, now)
+          };
+        }
+        case "REQUEST": {
+          const [, t, to, innerAction] = sexpr;
+          const inner = this.parseActionSExpr(innerAction, now);
+          if (!inner) return null;
+          return {
+            kind: "REQUEST",
+            to: String(to),
+            action: inner,
+            t: this.resolveTimeExpr(t, now)
+          };
+        }
+        case "UNREQUEST": {
+          const [, t, to, innerAction] = sexpr;
+          const inner = this.parseActionSExpr(innerAction, now);
+          if (!inner) return null;
+          return {
+            kind: "UNREQUEST",
+            to: String(to),
+            action: inner,
+            t: this.resolveTimeExpr(t, now)
+          };
+        }
+        case "DO": {
+          const [, t, name, ...kvPairs] = sexpr;
+          const args = this.parseKvArgs(kvPairs);
+          return {
+            kind: "DO",
+            name: String(name),
+            args,
+            t: this.resolveTimeExpr(t, now)
+          };
+        }
+        case "IF": {
+          const [, cond, innerAction] = sexpr;
+          const inner = this.parseActionSExpr(innerAction, now);
+          if (!inner) return null;
+          // For now, parse cond as a simple mental condition
+          // This is simplified; full parsing would need the DSL parser's mental condition logic
+          return {
+            kind: "IF",
+            cond: { kind: "TRUE" }, // Simplified - would need full mental condition parsing
+            action: inner
+          };
+        }
+        case "REFRAIN": {
+          const [, innerAction] = sexpr;
+          const inner = this.parseActionSExpr(innerAction, now);
+          if (!inner) return null;
+          return {
+            kind: "REFRAIN",
+            action: inner
+          };
+        }
+        default:
+          return null;
+      }
+    } catch (err) {
+      console.warn(`Failed to parse action S-expr:`, sexpr, err);
+      return null;
+    }
+  }
+
+  /**
+   * Resolve time expression (supports arithmetic)
+   */
+  private resolveTimeExpr(t: any, now: number): number | undefined {
+    if (t === undefined || t === null) return now;
+    if (typeof t === "number") return t;
+    if (Array.isArray(t)) {
+      return evaluateTimeExpr(t, now);
+    }
+    const s = String(t);
+    if (s === "now") return now;
+    if (/^\d+$/.test(s)) return Number(s);
+    return now;
+  }
+
+  /**
+   * Parse key-value arguments (:key val :key2 val2 ...)
+   */
+  private parseKvArgs(items: any[]): any {
+    const args: any = {};
+    for (let i = 0; i < items.length; i += 2) {
+      const k = String(items[i]);
+      if (!k.startsWith(":")) continue;
+      const v = items[i + 1];
+      args[k.slice(1)] = Array.isArray(v) 
+        ? v.map(String).join(" ")
+        : typeof v === "number" ? v : String(v);
+    }
+    return args;
+  }
+
+  /**
+   * Sample LLM to generate actions based on current mental state
+   */
+  async sampleLLM(opts: {
+    now: number;
+    timegrainSec: number;
+    inbox: Message[];
+    agentsDirectory: Map<string, string[]>;
+    conversationId?: string;
+    llmCaller: (prompt: string) => Promise<string>;
+  }): Promise<void> {
+    if (!this.llmSamplingEnabled) return;
+    
+    const { now, timegrainSec, inbox, agentsDirectory, conversationId, llmCaller } = opts;
+    
+    // Build prompt
+    const prompt = this.buildPrompt({ now, timegrainSec, inbox, agentsDirectory });
+    
+    // Call LLM
+    let rawOutput: string;
+    try {
+      rawOutput = await llmCaller(prompt);
+    } catch (err) {
+      console.warn(`LLM sampling failed for ${this.id}:`, err);
+      return;
+    }
+    
+    // Parse output
+    const actions = this.parseAgent0Text(rawOutput, now);
+    
+    // Convert to commitments
+    for (const action of actions) {
+      // Validate capability preconditions for DO actions
+      if (action.kind === "DO") {
+        const cap = this.caps.get(action.name);
+        if (!cap) {
+          console.warn(`Agent ${this.id} tried to commit unknown capability: ${action.name}`);
+          continue;
+        }
+        if (cap.precond) {
+          const v = await this.evalMental(cap.precond);
+          if (v !== "T") {
+            console.warn(`Agent ${this.id} capability ${action.name} precondition failed: ${v}`);
+            continue;
+          }
+        }
+      }
+      
+      // Create commitment
+      const dueAt = typeof (action as any).t === "number" ? (action as any).t : now;
+      const commitment: Commitment = {
+        id: crypto.randomUUID(),
+        toAgentId: this.id,
+        payload: action,
+        actionHash: actionHash(action),
+        dueAt,
+        status: "pending",
+        createdAt: now,
+        updatedAt: now,
+        conversationId: conversationId ?? "default"
+      };
+      
+      this.commitments.add(commitment);
+    }
+  }
 
   async assimilateInbox(inbox: Message[]): Promise<void> {
     for (const m of inbox) {
@@ -119,7 +399,7 @@ export class Agent {
     }
   }
 
-  private async execAction(c: Commitment, now: number): Promise<void> {
+  async execAction(c: Commitment, now: number): Promise<void> {
     const a = c.payload;
     // Get conversation from the commitment, fallback to default
     const conversationId = c.conversationId ?? "default";

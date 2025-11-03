@@ -7,7 +7,7 @@
 // Routing: workspace parameter determines which RuntimeDO instance (shared agent space)
 // conversationId is just a field on messages for threading/grouping within a workspace.
 //
-// This keeps Shoham's loop (update → execute) and speech acts. See paper: Fig. 1 (p. 69) 
+// This keeps Shoham's loop (update → execute) and speech acts. See paper: Fig. 1 (p. 69)
 // for the loop; §6.1–6.2 for speech acts and execution semantics.
 
 import type { Agent } from "./agent";
@@ -51,17 +51,17 @@ export class CapabilityRegistry {
 export default {
   async fetch(req: Request, env: Env) {
     const url = new URL(req.url);
-
     // POST /api/chat { conversationId, userId, text, workspace }
     if (req.method === "POST" && url.pathname === "/api/chat") {
-      const { conversationId, userId, text, agentId, workspace } = await req.json<any>();
+      const { conversationId, userId, text, agentId, workspace } =
+        await req.json<any>();
       const workspaceId = workspace ?? "default";
       const id = env.RUNTIME.idFromName(workspaceId);
       const stub = env.RUNTIME.get(id);
       const res = await stub.fetch("http://do/enqueue", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ conversationId, userId, text, agentId })
+        body: JSON.stringify({ conversationId, userId, text, agentId }),
       });
       return res;
     }
@@ -90,29 +90,29 @@ export default {
     if (url.pathname.startsWith("/api/")) {
       // Get workspaceId from query param, or for POST/PUT check body, or default
       let workspaceId = url.searchParams.get("workspace");
-      
+
       if (!workspaceId && (req.method === "POST" || req.method === "PUT")) {
         // For POST/PUT requests, try to get workspace from body
         const clonedReq = req.clone();
         try {
-          const body = await clonedReq.json<{workspace: string}>();
+          const body = await clonedReq.json<{ workspace: string }>();
           workspaceId = body.workspace;
         } catch {
           // If body parsing fails, just use default
         }
       }
-      
+
       workspaceId = workspaceId ?? "default";
       const id = env.RUNTIME.idFromName(workspaceId);
       const stub = env.RUNTIME.get(id);
-      
+
       // Forward the request with the original URL preserved
       // The DO will handle detailed routing (agents/:id, agents/:id/beliefs, etc.)
       return stub.fetch(req);
     }
 
     return new Response("Not found", { status: 404 });
-  }
+  },
 };
 
 export { RuntimeDO } from "./runtime";

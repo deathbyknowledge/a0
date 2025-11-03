@@ -210,9 +210,9 @@ CREATE INDEX IF NOT EXISTS idx_capability_checks_agent ON capability_checks(agen
       const row = this.sql
         .exec(`SELECT * FROM messages WHERE id = ?`, id)
         .one() as any;
-      
+
       if (!row) return undefined;
-      
+
       return {
         id: row.id,
         type: row.type,
@@ -249,12 +249,13 @@ CREATE INDEX IF NOT EXISTS idx_capability_checks_agent ON capability_checks(agen
 
 interface AgentProfile {
   timegrainMs: number;
+  llmSamplingEnabled: boolean;
   allowedCaps: Set<string>;
   capPreconds: Map<string, MentalCondition | undefined>;
   programSource: string | null;
 }
 
-class ScopedCapabilityRegistry {
+export class ScopedCapabilityRegistry {
   constructor(
     private global: CapabilityRegistry,
     private profile: AgentProfile
@@ -362,7 +363,8 @@ export class RuntimeDO extends DurableObject {
       .exec<{ name: string }>(`PRAGMA table_info(agents)`)
       .toArray();
     const hasTimegrain = info.some((c) => c.name === "timegrain_ms");
-    if (!hasTimegrain) {
+    const hasLlmSampling = info.some((c) => c.name === "llm_sampling");
+    if (!hasTimegrain || !hasLlmSampling) {
       this.sql.exec(`DROP TABLE IF EXISTS agents`);
       this.sql.exec(`DROP TABLE IF EXISTS agent_capabilities`);
     }
@@ -370,6 +372,7 @@ export class RuntimeDO extends DurableObject {
       CREATE TABLE IF NOT EXISTS agents (
         id             TEXT PRIMARY KEY,
         timegrain_ms   INTEGER NOT NULL,
+        llm_sampling   INTEGER NOT NULL DEFAULT 0,
         program_source TEXT
       )
     `);
@@ -389,6 +392,7 @@ export class RuntimeDO extends DurableObject {
   private createDefaultProfile(): AgentProfile {
     return {
       timegrainMs: 500,
+      llmSamplingEnabled: false,
       allowedCaps: new Set(["respond"]),
       capPreconds: new Map(),
       programSource: null,
@@ -400,8 +404,9 @@ export class RuntimeDO extends DurableObject {
       .exec<{
         id: string;
         timegrain_ms: number;
+        llm_sampling: number;
         program_source: string | null;
-      }>(`SELECT id, timegrain_ms, program_source FROM agents`)
+      }>(`SELECT id, timegrain_ms, llm_sampling, program_source FROM agents`)
       .toArray();
     for (const row of agents) {
       const capRows = this.sql
@@ -423,6 +428,7 @@ export class RuntimeDO extends DurableObject {
       if (allowedCaps.size === 0) allowedCaps.add("respond");
       const profile: AgentProfile = {
         timegrainMs: row.timegrain_ms ?? 500,
+        llmSamplingEnabled: (row.llm_sampling ?? 0) === 1,
         allowedCaps,
         capPreconds,
         programSource: row.program_source ?? null,
@@ -448,10 +454,10 @@ export class RuntimeDO extends DurableObject {
       profile.allowedCaps.add("respond");
     }
     this.sql.exec(
-      `INSERT INTO agents (id, timegrain_ms, program_source)
-       VALUES (?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET timegrain_ms = excluded.timegrain_ms, program_source = excluded.program_source`,
-      ...[agentId, profile.timegrainMs, profile.programSource ?? null]
+      `INSERT INTO agents (id, timegrain_ms, llm_sampling, program_source)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET timegrain_ms = excluded.timegrain_ms, llm_sampling = excluded.llm_sampling, program_source = excluded.program_source`,
+      ...[agentId, profile.timegrainMs, profile.llmSamplingEnabled ? 1 : 0, profile.programSource ?? null]
     );
     this.sql.exec(`DELETE FROM agent_capabilities WHERE agent_id = ?`, agentId);
     for (const name of profile.allowedCaps) {
@@ -490,6 +496,8 @@ export class RuntimeDO extends DurableObject {
   ): void {
     const ctx = this.ensureAgent(agentId);
     ctx.profile.timegrainMs = spec.timegrainMs ?? ctx.profile.timegrainMs;
+    ctx.profile.llmSamplingEnabled = spec.llmSamplingEnabled;
+    ctx.agent.llmSamplingEnabled = spec.llmSamplingEnabled; // Sync to agent instance
     if (programSource !== undefined) ctx.profile.programSource = programSource;
 
     const neededCaps = new Set<string>();
@@ -1193,11 +1201,9 @@ export class RuntimeDO extends DurableObject {
 
       // Also schedule based on timegrain for periodic ticks
       // Even without commitments, agents should tick to process inbox and evaluate rules
-      const nextTick =
-        ctx.agent.lastTickAt + Math.floor(ctx.profile.timegrainMs / 1000);
-      if (nextTick > now) {
-        times.push(nextTick);
-      }
+      const deltaSec = Math.max(1, Math.ceil(ctx.profile.timegrainMs / 1000));
+      const nextTick = (ctx.agent.lastTickAt ?? now) + deltaSec;
+      times.push(nextTick);
     }
 
     if (times.length === 0) return;
@@ -1259,13 +1265,8 @@ export class RuntimeDO extends DurableObject {
       const caps = new ScopedCapabilityRegistry(this.globalCaps, profile);
       const beliefs = new BeliefStore(this.oracle, agentId, this.sql);
       const commitments = new CommitmentLedger(this.sql, agentId);
-      const agent = new Agent(
-        agentId,
-        this.bus,
-        beliefs,
-        commitments,
-        caps
-      );
+      const agent = new Agent(agentId, this.bus, beliefs, commitments, caps);
+      agent.llmSamplingEnabled = profile.llmSamplingEnabled;
       ctx = {
         agent,
         beliefs,
@@ -1342,6 +1343,13 @@ export class RuntimeDO extends DurableObject {
   private async tick() {
     console.log("tick");
     const now = nowSec();
+    
+    // Build agents directory for LLM sampling
+    const agentsDirectory = new Map<string, string[]>();
+    for (const [id, ctx] of this.agents.entries()) {
+      agentsDirectory.set(id, ctx.caps.allowed());
+    }
+    
     for (const [agentId, ctx] of this.agents) {
       const inbox = this.bus.drainInbox(agentId, 512);
 
@@ -1350,9 +1358,26 @@ export class RuntimeDO extends DurableObject {
         this.broadcast({ type: "message", data: msg });
       }
 
+      // 1. Assimilate inbox (update beliefs, cancel commitments)
       await ctx.agent.assimilateInbox(inbox);
+      
+      // 2. Apply DSL program rules
       await ctx.agent.applyProgram(inbox, now);
-      await ctx.agent.executeDue(now);
+      
+      // 3. LLM sampling trigger: new messages arrived
+      if (inbox.length > 0 && ctx.agent.llmSamplingEnabled) {
+        await ctx.agent.sampleLLM({
+          now,
+          timegrainSec: Math.ceil(ctx.profile.timegrainMs / 1000),
+          inbox,
+          agentsDirectory,
+          conversationId: inbox[inbox.length - 1]?.conversationId,
+          llmCaller: (prompt) => this.callLLMOrEcho(prompt)
+        });
+      }
+      
+      // 4. Execute due commitments (includes inner loop for DO actions)
+      await this.executeDueWithSampling(ctx, now, agentsDirectory);
 
       // Update last tick time for timegrain-based scheduling
       ctx.agent.lastTickAt = now;
@@ -1360,9 +1385,64 @@ export class RuntimeDO extends DurableObject {
     await this.scheduleNextAlarm();
   }
 
+  /**
+   * Execute due commitments with inner loop for DO actions
+   */
+  private async executeDueWithSampling(
+    ctx: AgentContext,
+    now: number,
+    agentsDirectory: Map<string, string[]>
+  ): Promise<void> {
+    const MAX_ITERATIONS = 10;
+    let iteration = 0;
+    
+    while (iteration < MAX_ITERATIONS) {
+      const due = ctx.commitments.due(now);
+      if (due.length === 0) break;
+      
+      let hadDoAction = false;
+      
+      for (const c of due) {
+        let ok = true;
+        try {
+          // Check if this is a DO action
+          const isDoAction = c.payload.kind === "DO";
+          if (isDoAction) hadDoAction = true;
+          
+          await ctx.agent.execAction(c, now);
+        } catch (err) {
+          ok = false;
+          console.warn(`Action execution failed for ${ctx.agent.id}:`, err);
+        }
+        
+        // Update commitment status
+        ctx.commitments.updateStatus(c.id, ok ? "executed" : "failed", now);
+      }
+      
+      // Inner loop: if we executed DO actions and LLM sampling is enabled, re-sample
+      if (hadDoAction && ctx.agent.llmSamplingEnabled) {
+        await ctx.agent.sampleLLM({
+          now,
+          timegrainSec: Math.ceil(ctx.profile.timegrainMs / 1000),
+          inbox: [], // No new messages in inner loop
+          agentsDirectory,
+          conversationId: due[0]?.conversationId,
+          llmCaller: (prompt) => this.callLLMOrEcho(prompt)
+        });
+        iteration++;
+      } else {
+        break; // No DO actions or sampling disabled, exit loop
+      }
+    }
+    
+    if (iteration >= MAX_ITERATIONS) {
+      console.warn(`Agent ${ctx.agent.id} hit max iterations (${MAX_ITERATIONS}) in inner loop`);
+    }
+  }
+
   private async callLLMOrEcho(text: string): Promise<string> {
     // Preserve test behavior unless configured
-    if (!this.env.LLM_URL || !this.env.LLM_KEY) return "a";
+    if (!this.env.LLM_URL || !this.env.LLM_KEY) return text;
     try {
       const res = await fetch(this.env.LLM_URL, {
         method: "POST",
@@ -1386,9 +1466,9 @@ export class RuntimeDO extends DurableObject {
         json.output?.trim?.() ??
         json.choices?.[0]?.message?.content?.trim?.() ??
         json.choices?.[0]?.text?.trim?.();
-      return candidate || "a";
+      return candidate ?? text;
     } catch {
-      return "a";
+      return text;
     }
   }
 

@@ -1,4 +1,5 @@
 import type { Action } from "./types";
+import { env } from "cloudflare:workers";
 
 export function nowSec(): number {
   return Math.floor(Date.now() / 1000);
@@ -28,11 +29,11 @@ export function stableStringify(o: any): string {
 }
 
 function stripT(x: any): any {
-  if (!x || typeof x !== 'object') return x;
+  if (!x || typeof x !== "object") return x;
   if (Array.isArray(x)) return x.map(stripT);
   const out: any = {};
   for (const k of Object.keys(x).sort()) {
-    if (k === 't') continue;      // ignore time for cancellation semantics
+    if (k === "t") continue; // ignore time for cancellation semantics
     out[k] = stripT(x[k]);
   }
   return out;
