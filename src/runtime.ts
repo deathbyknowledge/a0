@@ -12,9 +12,10 @@ import type {
   Commitment,
 } from "./types";
 import { actionHash, nowSec } from "./utils";
-import { Agent, CommitRule, type RuleContext } from "./agent";
+import { Agent } from "./agent";
 import { DurableObject } from "cloudflare:workers";
-import { ProgramCompiler, DslCommitRule, type CompiledProgram } from "./dsl";
+import { ProgramCompiler, type CompiledProgram } from "./dsl";
+import { DslEngine } from "./engine";
 import assistantProgram from "../programs/assistant.a0";
 
 /* =========================
@@ -56,14 +57,16 @@ CREATE INDEX IF NOT EXISTS idx_beliefs_agent_current ON beliefs(agentId, current
 
 -- Commitments (scheduler)
 CREATE TABLE IF NOT EXISTS commitments (
-  id           TEXT PRIMARY KEY,
-  toAgentId    TEXT NOT NULL,
-  payloadJson  TEXT NOT NULL,
-  actionHash   TEXT NOT NULL,
-  dueAt        INTEGER NOT NULL,
-  status       TEXT NOT NULL CHECK (status IN ('pending','executed','canceled','failed')),
-  createdAt    INTEGER NOT NULL,
-  updatedAt    INTEGER NOT NULL
+  id              TEXT PRIMARY KEY,
+  toAgentId       TEXT NOT NULL,
+  payloadJson     TEXT NOT NULL,
+  actionHash      TEXT NOT NULL,
+  dueAt           INTEGER NOT NULL,
+  status          TEXT NOT NULL CHECK (status IN ('pending','executed','canceled','failed')),
+  createdAt       INTEGER NOT NULL,
+  updatedAt       INTEGER NOT NULL,
+  causeMsgId      INTEGER,
+  conversationId  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_commitments_due ON commitments(status, dueAt);
 CREATE INDEX IF NOT EXISTS idx_commitments_hash ON commitments(actionHash, status);
@@ -200,6 +203,29 @@ CREATE INDEX IF NOT EXISTS idx_capability_checks_agent ON capability_checks(agen
       conversationId: r.conversation,
       content: JSON.parse(r.contentJson),
     }));
+  }
+
+  getMessage(id: number): Message | undefined {
+    try {
+      const row = this.sql
+        .exec(`SELECT * FROM messages WHERE id = ?`, id)
+        .one() as any;
+      
+      if (!row) return undefined;
+      
+      return {
+        id: row.id,
+        type: row.type,
+        src: row.src,
+        dst: row.dst,
+        aboutTime: row.aboutTime ?? undefined,
+        sentAt: row.sentAt,
+        conversationId: row.conversation,
+        content: JSON.parse(row.contentJson),
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   listByConversation(conversation: string): Message[] {
@@ -403,7 +429,6 @@ export class RuntimeDO extends DurableObject {
       };
       this.ensureAgent(row.id, {
         profile,
-        rules: [], // Rules will be set by applyProgramSpec if program exists
         skipPersist: true,
       });
       if (profile.programSource) {
@@ -483,7 +508,7 @@ export class RuntimeDO extends DurableObject {
     }
     ctx.profile.capPreconds = nextPreconds;
 
-    ctx.agent.rules = spec.rules.map((r) => new DslCommitRule(r));
+    ctx.agent.program = { engine: new DslEngine(spec.rules) };
     if (persist) this.saveAgent(agentId, ctx.profile);
   }
 
@@ -799,10 +824,12 @@ export class RuntimeDO extends DurableObject {
         return new Response("Agent not found", { status: 404 });
       }
 
+      // Get rules from the program/engine if available
+      const rules = ctx.agent.program?.engine?.["rules"] ?? [];
       return Response.json({
-        rules: ctx.agent.rules.map((r, idx) => ({
+        rules: rules.map((_r: any, idx: number) => ({
           index: idx,
-          type: r.constructor.name,
+          type: "DslCommitRule",
         })),
       });
     }
@@ -1205,8 +1232,8 @@ export class RuntimeDO extends DurableObject {
       }
     } catch (err) {
       console.error("Failed to initialize assistant with DSL program:", err);
-      // Fallback: create assistant with empty rules
-      this.ensureAgent(agentId, { rules: [] });
+      // Fallback: create assistant without program
+      this.ensureAgent(agentId);
     }
   }
 
@@ -1221,7 +1248,6 @@ export class RuntimeDO extends DurableObject {
   private ensureAgent(
     agentId: string,
     opts?: {
-      rules?: CommitRule[];
       profile?: AgentProfile;
       skipPersist?: boolean;
     }
@@ -1233,14 +1259,12 @@ export class RuntimeDO extends DurableObject {
       const caps = new ScopedCapabilityRegistry(this.globalCaps, profile);
       const beliefs = new BeliefStore(this.oracle, agentId, this.sql);
       const commitments = new CommitmentLedger(this.sql, agentId);
-      const rules = opts?.rules ?? [];
       const agent = new Agent(
         agentId,
         this.bus,
         beliefs,
         commitments,
-        caps,
-        rules
+        caps
       );
       ctx = {
         agent,
@@ -1251,8 +1275,6 @@ export class RuntimeDO extends DurableObject {
       };
       this.agents.set(agentId, ctx);
       if (!opts?.skipPersist) this.saveAgent(agentId, profile);
-    } else if (opts?.rules) {
-      ctx.agent.rules = opts.rules;
     }
     return ctx;
   }
@@ -1329,7 +1351,7 @@ export class RuntimeDO extends DurableObject {
       }
 
       await ctx.agent.assimilateInbox(inbox);
-      await ctx.agent.applyRules(inbox, now);
+      await ctx.agent.applyProgram(inbox, now);
       await ctx.agent.executeDue(now);
 
       // Update last tick time for timegrain-based scheduling

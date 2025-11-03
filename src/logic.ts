@@ -152,7 +152,7 @@ export class MockOracle implements LlmBeliefOracle {
 }
 
 export class LLMOracle implements LlmBeliefOracle {
-  constructor(private env: { LLM_URL?: string; LLM_KEY?: string }) {}
+  constructor(private env: { LLM_URL?: string; LLM_KEY?: string, LLM_MODEL?: string }) {}
 
   private async llm(prompt: string): Promise<string> {
     if (!this.env.LLM_URL || !this.env.LLM_KEY) return "U";

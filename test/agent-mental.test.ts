@@ -1,11 +1,24 @@
 import { describe, it, expect } from 'vitest';
-import { Agent, CommitRule } from '../src/agent';
+import { Agent } from '../src/agent';
 import type { Message, Commitment, Action, Belief } from '../src/types';
 import { actionHash } from '../src/utils';
+import { DslEngine } from '../src/engine';
+import type { DslCommitRuleSpec } from '../src/dsl';
 
 const stubBus: any = {
   send() {},
   drainInbox() { return []; },
+  getMessage(id: number) { 
+    return { 
+      id, 
+      type: 'INFORM', 
+      src: 'user', 
+      dst: 'assistant', 
+      sentAt: 0, 
+      conversationId: 'default', 
+      content: { kind: 'INFORM', factText: 'test' } 
+    }; 
+  },
 };
 
 class StubBeliefs {
@@ -81,7 +94,7 @@ describe('Agent.evalMental', () => {
     const beliefs = new StubBeliefs(['cats are cute']);
     const commits = new StubCommits(new Set());
     const caps = { get: (_: string) => undefined };
-    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, []);
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any);
 
     expect(await a.evalMental({ kind: 'TRUE' })).toBe('T');
     expect(await a.evalMental({ kind: 'B', queryText: 'cats' })).toBe('T');
@@ -107,7 +120,7 @@ describe('Agent.evalMental', () => {
       updatedAt: 0,
     });
     const caps = { get: (_: string) => undefined };
-    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, []);
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any);
 
     // Should return T because commitment exists
     expect(await a.evalMental({ kind: 'CMT', action })).toBe('T');
@@ -123,7 +136,7 @@ describe('Agent.assimilateInbox', () => {
     const beliefs = new StubBeliefs([]);
     const commits = new StubCommits(new Set());
     const caps = { get: (_: string) => undefined };
-    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, []);
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any);
 
     const msg: Message = {
       id: 1,
@@ -158,7 +171,7 @@ describe('Agent.assimilateInbox', () => {
       updatedAt: 0,
     });
     const caps = { get: (_: string) => undefined };
-    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, []);
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any);
 
     const msg: Message = {
       id: 2,
@@ -182,17 +195,16 @@ describe('Agent.applyRules', () => {
     const commits = new StubCommits(new Set());
     const caps = { get: (name: string) => name === 'respond' ? { name: 'respond', exec: async () => {} } : undefined };
     
-    class TestRule extends CommitRule {
-      async evaluate(_agent: any, ctx: any): Promise<Action[]> {
-        if (ctx.inbox.length > 0) {
-          return [{ kind: 'DO', name: 'respond', args: { to: 'user' } }];
-        }
-        return [];
-      }
-    }
+    // Create a rule that fires when there's an INFORM message
+    const ruleSpec: DslCommitRuleSpec = {
+      msgcond: ['?from', 'INFORM', '?text'],
+      mntlcond: { kind: 'TRUE' },
+      effects: [{ agent: 'assistant', action: { kind: 'DO', name: 'respond', args: { to: 'user' } } }]
+    };
     
-    const rule = new TestRule();
-    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, [rule]);
+    const engine = new DslEngine([ruleSpec]);
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any);
+    a.program = { engine };
 
     const msg: Message = {
       id: 1,
@@ -204,9 +216,9 @@ describe('Agent.applyRules', () => {
       content: { kind: 'INFORM', factText: 'hello' },
     };
 
-    await a.applyRules([msg], 100);
+    await a.applyProgram([msg], 100);
     
-    const action: Action = { kind: 'DO', name: 'respond', args: { to: 'user' } };
+    const action: Action = { kind: 'DO', name: 'respond', args: { to: 'user' }, t: 100 };
     const hash = actionHash(action);
     expect(commits.byHash(hash).length).toBe(1);
   });
@@ -222,19 +234,21 @@ describe('Agent.applyRules', () => {
       } : undefined 
     };
     
-    class TestRule extends CommitRule {
-      async evaluate(_agent: any, _ctx: any): Promise<Action[]> {
-        return [{ kind: 'DO', name: 'respond', args: { to: 'user' } }];
-      }
-    }
+    // Create a rule that always fires
+    const ruleSpec: DslCommitRuleSpec = {
+      msgcond: true,
+      mntlcond: { kind: 'TRUE' },
+      effects: [{ agent: 'assistant', action: { kind: 'DO', name: 'respond', args: { to: 'user' } } }]
+    };
     
-    const rule = new TestRule();
-    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, [rule]);
+    const engine = new DslEngine([ruleSpec]);
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any);
+    a.program = { engine };
 
-    await a.applyRules([], 100);
+    await a.applyProgram([], 100);
     
     // Precondition not met, so no commitment should be created
-    const action: Action = { kind: 'DO', name: 'respond', args: { to: 'user' } };
+    const action: Action = { kind: 'DO', name: 'respond', args: { to: 'user' }, t: 100 };
     const hash = actionHash(action);
     expect(commits.byHash(hash).length).toBe(0);
   });
@@ -252,7 +266,7 @@ describe('Agent.executeDue', () => {
       } : undefined 
     };
     
-    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, []);
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any);
     
     const action: Action = { kind: 'DO', name: 'test', args: {} };
     const commitment: Commitment = {
@@ -283,7 +297,7 @@ describe('Agent.executeDue', () => {
       } : undefined 
     };
     
-    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any, []);
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any);
     
     const action: Action = { kind: 'DO', name: 'fail', args: {} };
     const commitment: Commitment = {

@@ -224,8 +224,8 @@ export class CommitmentLedger {
     }
     if (this.sql) {
       this.sql.exec(
-        `INSERT INTO commitments (id, toAgentId, payloadJson, actionHash, dueAt, status, createdAt, updatedAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO commitments (id, toAgentId, payloadJson, actionHash, dueAt, status, createdAt, updatedAt, causeMsgId, conversationId)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ...[
           c.id,
           c.toAgentId,
@@ -235,6 +235,8 @@ export class CommitmentLedger {
           c.status,
           c.createdAt,
           c.updatedAt,
+          c.causeMsgId ?? null,
+          c.conversationId ?? null,
         ]
       );
     } else {
@@ -358,6 +360,7 @@ export class CommitmentLedger {
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
       causeMsgId: r.causeMsgId ?? undefined,
+      conversationId: r.conversationId ?? undefined,
     }));
   }
 }

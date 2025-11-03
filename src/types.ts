@@ -110,4 +110,5 @@ export interface Commitment {
   createdAt: number;
   updatedAt: number;
   causeMsgId?: number;
+  conversationId?: string;
 }

@@ -309,14 +309,8 @@ export interface RuntimeMessage {
   content: any;
 }
 
-export abstract class CommitRule {
-  abstract evaluate(agent: any, ctx: RuleContext): Promise<Action[]>;
-}
-
-export class DslCommitRule extends CommitRule {
-  constructor(private spec: DslCommitRuleSpec) {
-    super();
-  }
+export class DslCommitRule {
+  constructor(private spec: DslCommitRuleSpec) {}
 
   async evaluate(
     agent: { evalMental: (m: MentalCondition) => Promise<Truth> },
@@ -326,11 +320,11 @@ export class DslCommitRule extends CommitRule {
     const out: Action[] = [];
     for (const env of envs) {
       const ok = await agent.evalMental(
-        this.substCond(this.spec.mntlcond, env)
+        this.substCond(this.spec.mntlcond, env.env)
       );
       if (ok === "T") {
         for (const eff of this.spec.effects) {
-          const action = this.substAction(eff.action, env, ctx.now);
+          const action = this.substAction(eff.action, env.env, ctx.now);
           out.push(action);
         }
       }
@@ -338,19 +332,42 @@ export class DslCommitRule extends CommitRule {
     return out;
   }
 
+  async evaluateWithCauses(
+    agent: { evalMental: (m: MentalCondition) => Promise<Truth> },
+    ctx: RuleContext
+  ): Promise<{ actions: Action[]; msgIdsPerAction: number[][] }> {
+    const envs = this.matchMsgCond(this.spec.msgcond, ctx.inbox);
+    const actions: Action[] = [];
+    const msgIdsPerAction: number[][] = [];
+    
+    for (const { env, msgIds } of envs) {
+      const ok = await agent.evalMental(
+        this.substCond(this.spec.mntlcond, env)
+      );
+      if (ok === "T") {
+        for (const eff of this.spec.effects) {
+          const action = this.substAction(eff.action, env, ctx.now);
+          actions.push(action);
+          msgIdsPerAction.push(msgIds);
+        }
+      }
+    }
+    
+    return { actions, msgIdsPerAction };
+  }
+
   /* ---------- message condition matching (very small) ---------- */
   private matchMsgCond(
     cond: S,
     inbox: RuntimeMessage[]
-  ): Record<string, string>[] {
+  ): { env: Record<string, string>; msgIds: number[] }[] {
     const head = Array.isArray(cond) ? String(cond[0]).toUpperCase() : "B";
-    if (!Array.isArray(cond)) return [{}];
+    if (!Array.isArray(cond)) return [{ env: {}, msgIds: [] }];
     if (head === "AND") {
-      return cond
-        .slice(1)
+      return (cond.slice(1) as S[])
         .reduce(
           (acc, c) => this.bindAnd(acc, this.matchMsgCond(c as S, inbox)),
-          [{} as Record<string, string>]
+          [{ env: {} as Record<string, string>, msgIds: [] as number[] }] as { env: Record<string, string>; msgIds: number[] }[]
         );
     }
     if (head === "OR") {
@@ -358,12 +375,12 @@ export class DslCommitRule extends CommitRule {
     }
     if (head === "NOT") {
       const m = this.matchMsgCond(cond[1] as S, inbox);
-      return m.length === 0 ? [{}] : [];
+      return m.length === 0 ? [{ env: {}, msgIds: [] }] : [];
     }
     // pattern: (<from> INFORM <text>) | (<from> REQUEST <action>) | (<from> UNREQUEST <action>)
     return inbox.flatMap((msg) => {
       const env = this.tryMatchMsgPattern(cond, msg);
-      return env ? [env] : [];
+      return env ? [{ env, msgIds: [msg.id] }] : [];
     });
   }
 
@@ -395,14 +412,18 @@ export class DslCommitRule extends CommitRule {
   }
 
   private bindAnd(
-    a: Record<string, string>[],
-    b: Record<string, string>[]
-  ): Record<string, string>[] {
-    const out: Record<string, string>[] = [];
+    a: { env: Record<string, string>; msgIds: number[] }[],
+    b: { env: Record<string, string>; msgIds: number[] }[]
+  ): { env: Record<string, string>; msgIds: number[] }[] {
+    const out: { env: Record<string, string>; msgIds: number[] }[] = [];
     for (const ea of a)
       for (const eb of b) {
-        const ok = Object.keys(ea).every((k) => !(k in eb) || eb[k] === ea[k]);
-        if (ok) out.push({ ...ea, ...eb });
+        const ok = Object.keys(ea.env).every((k) => !(k in eb.env) || eb.env[k] === ea.env[k]);
+        if (ok) {
+          // Union message IDs
+          const msgIds = [...new Set([...ea.msgIds, ...eb.msgIds])];
+          out.push({ env: { ...ea.env, ...eb.env }, msgIds });
+        }
       }
     return out;
   }
