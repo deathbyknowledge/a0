@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { stableStringify, actionHash, actionCancelHash, nowSec } from '../src/utils';
-import type { Action } from '../src/types';
+import { stableStringify, actionHash, actionCancelHash, nowSec } from '../../src/utils';
+import type { Action } from '../../src/types';
 
 describe('stableStringify', () => {
   it('sorts object keys', () => {

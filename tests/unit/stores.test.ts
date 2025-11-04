@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { BeliefStore, CommitmentLedger } from '../src/stores';
-import type { Message, Commitment, Truth } from '../src/types';
-import { nowSec } from '../src/utils';
-import type { LlmBeliefOracle, OracleVerdict } from '../src/logic';
+import { BeliefStore, CommitmentLedger } from '../../src/stores';
+import type { Message, Commitment, Truth } from '../../src/types';
+import { nowSec } from '../../src/utils';
+import type { LlmBeliefOracle, OracleVerdict } from '../../src/logic';
 
 class RecordingOracle implements LlmBeliefOracle {
   public entailedByCalls: { query: { text: string; aboutTime?: number }; workingSetLength: number }[] = [];

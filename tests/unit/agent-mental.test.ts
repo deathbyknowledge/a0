@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { Agent } from '../src/agent';
-import type { Message, Commitment, Action, Belief } from '../src/types';
-import { actionHash } from '../src/utils';
-import { DslEngine } from '../src/engine';
-import type { DslCommitRuleSpec } from '../src/dsl';
+import { Agent } from '../../src/agent';
+import type { Message, Commitment, Action, Belief } from '../../src/types';
+import { actionHash } from '../../src/utils';
+import { DslEngine } from '../../src/engine';
+import type { DslCommitRuleSpec } from '../../src/dsl';
 
 const stubBus: any = {
   send() {},

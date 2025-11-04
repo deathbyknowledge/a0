@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { UnimplementedOracle, MockOracle } from '../src/logic';
-import type { Belief } from '../src/types';
+import { UnimplementedOracle, MockOracle } from '../../src/logic';
+import type { Belief } from '../../src/types';
 
 describe('UnimplementedOracle', () => {
   it('returns U for entailedBy', async () => {

@@ -16,7 +16,7 @@ import { Agent } from "./agent";
 import { DurableObject } from "cloudflare:workers";
 import { ProgramCompiler, type CompiledProgram } from "./dsl";
 import { DslEngine } from "./engine";
-import assistantProgram from "../programs/assistant.a0";
+import type { RuntimeConfig, LLMConfig, OracleConfig } from "./config";
 
 /* =========================
  * Bus (in-DO)
@@ -301,11 +301,13 @@ export class RuntimeDO extends DurableObject {
   private agents = new Map<string, AgentContext>();
   private globalCaps: CapabilityRegistry;
   private wsConnections = new Set<WebSocket>();
+  private llmSampler?: (prompt: string) => Promise<string>;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.oracle =
-      env.LLM_URL && env.LLM_KEY
+    // Oracle will be initialized from config in initializeFromConfig()
+    // Temporary default until config is applied
+    this.oracle = env.LLM_URL && env.LLM_KEY
         ? new LLMOracle({ LLM_URL: env.LLM_URL, LLM_KEY: env.LLM_KEY })
         : new MockOracle();
     this.sql = ctx.storage.sql;
@@ -313,48 +315,102 @@ export class RuntimeDO extends DurableObject {
     this.globalCaps = this.createGlobalCapabilityRegistry();
     this.ensureAgentSchema();
     this.loadPersistedAgents();
-    if (!this.agents.has("assistant")) {
-      this.initializeAssistant();
+    // Config will be applied by initializeFromConfig() called from factory
+  }
+  
+  /**
+   * Initialize runtime from user-provided config.
+   * Called by the factory after construction.
+   */
+  protected initializeFromConfig(config: RuntimeConfig): void {
+    // Register capabilities from config
+    for (const cap of config.capabilities) {
+      this.globalCaps.register(cap);
+    }
+    
+    // Set up Oracle with separate config (or fallback to agent LLM config)
+    if (config.oracle) {
+      // Use dedicated oracle config
+      this.oracle = new LLMOracle({
+        LLM_URL: config.oracle.url,
+        LLM_KEY: config.oracle.apiKey,
+        LLM_MODEL: config.oracle.model,
+      });
+    } else if (config.llm) {
+      // Fallback to agent LLM config
+      this.oracle = new LLMOracle({
+        LLM_URL: config.llm.url,
+        LLM_KEY: config.llm.apiKey,
+        LLM_MODEL: config.llm.model,
+      });
+    } else if (this.env.LLM_URL && this.env.LLM_KEY) {
+      // Fallback to env vars (already initialized in constructor)
+      // Keep existing oracle
+    } else {
+      // No LLM config at all - use MockOracle
+      this.oracle = new MockOracle();
+    }
+    
+    // Set up LLM sampler for agent reasoning
+    if (config.llmSampler) {
+      this.llmSampler = config.llmSampler;
+    } else if (config.llm) {
+      // Use provided LLM config
+      this.llmSampler = async (prompt: string) => {
+        return this.callLLMWithConfig(prompt, config.llm!);
+      };
+    } else if (this.env.LLM_URL && this.env.LLM_KEY) {
+      // Fallback to env vars
+      this.llmSampler = async (prompt: string) => {
+        return this.callLLMOrEcho(prompt);
+      };
+    }
+    
+    // Initialize configured agents
+    if (config.agents) {
+      for (const agentConfig of config.agents) {
+        try {
+          const pc = new ProgramCompiler(agentConfig.id);
+          const spec = pc.compile(agentConfig.programSource);
+          
+          // Validate LLM config if agent uses llm-sampling
+          if (spec.llmSamplingEnabled && !this.llmSampler) {
+            throw new Error(
+              `Agent '${agentConfig.id}' has llm-sampling enabled but no LLM configuration provided. ` +
+              `Provide llm config, llmSampler function, or set LLM_URL/LLM_KEY env vars.`
+            );
+          }
+          
+          this.applyProgramSpec(agentConfig.id, spec, true, agentConfig.programSource);
+          
+          // Add initial beliefs if specified
+          if (spec.initialBeliefs.length > 0) {
+            const ctx = this.agents.get(agentConfig.id);
+            if (ctx) {
+              const now = nowSec();
+              for (const beliefText of spec.initialBeliefs) {
+                this.sql.exec(
+                  `INSERT INTO beliefs (id, agentId, text, assertedAt, current, source)
+                   VALUES (?, ?, ?, ?, 1, 'initial')`,
+                  crypto.randomUUID(),
+                  agentConfig.id,
+                  beliefText,
+                  now
+                );
+              }
+            }
+          }
+        } catch (err) {
+          console.error(`Failed to initialize agent '${agentConfig.id}':`, err);
+          throw err;
+        }
+      }
     }
   }
 
   private createGlobalCapabilityRegistry(): CapabilityRegistry {
     const registry = new CapabilityRegistry();
-    registry.register({
-      name: "respond",
-      exec: async (agent, args) => {
-        const to = args?.to ?? "user";
-        const userText = String(args?.text ?? "");
-        const reply = await this.callLLMOrEcho(userText);
-        // Send INFORM directly via bus instead of execAction to avoid bypassing commitment system
-        const conversationId =
-          (agent as any).currentConversationId ?? "default";
-        this.bus.send({
-          type: "INFORM",
-          src: agent.id,
-          dst: to,
-          conversationId,
-          content: { kind: "INFORM", factText: reply },
-        });
-      },
-    });
-    registry.register({
-      name: "echo",
-      exec: async (agent, args) => {
-        const to = args?.to ?? "user";
-        const text = String(args?.text ?? "");
-        // Send INFORM directly via bus instead of execAction to avoid bypassing commitment system
-        const conversationId =
-          (agent as any).currentConversationId ?? "default";
-        this.bus.send({
-          type: "INFORM",
-          src: agent.id,
-          dst: to,
-          conversationId,
-          content: { kind: "INFORM", factText: text },
-        });
-      },
-    });
+    // Capabilities are registered from user config
     return registry;
   }
 
@@ -393,7 +449,7 @@ export class RuntimeDO extends DurableObject {
     return {
       timegrainMs: 500,
       llmSamplingEnabled: false,
-      allowedCaps: new Set(["respond"]),
+      allowedCaps: new Set(),
       capPreconds: new Map(),
       programSource: null,
     };
@@ -425,7 +481,6 @@ export class RuntimeDO extends DurableObject {
         const cond = this.deserializeMentalCondition(cap.precond_json);
         if (cond) capPreconds.set(cap.capability_name, cond);
       }
-      if (allowedCaps.size === 0) allowedCaps.add("respond");
       const profile: AgentProfile = {
         timegrainMs: row.timegrain_ms ?? 500,
         llmSamplingEnabled: (row.llm_sampling ?? 0) === 1,
@@ -450,9 +505,6 @@ export class RuntimeDO extends DurableObject {
   }
 
   private saveAgent(agentId: string, profile: AgentProfile): void {
-    if (profile.allowedCaps.size === 0) {
-      profile.allowedCaps.add("respond");
-    }
     this.sql.exec(
       `INSERT INTO agents (id, timegrain_ms, llm_sampling, program_source)
        VALUES (?, ?, ?, ?)
@@ -506,8 +558,6 @@ export class RuntimeDO extends DurableObject {
       for (const eff of rule.effects)
         this.collectCapabilities(eff.action, neededCaps);
     }
-    if (neededCaps.size === 0) neededCaps.add("respond");
-
     const nextAllowed = new Set(neededCaps);
     ctx.profile.allowedCaps = nextAllowed;
     const nextPreconds = new Map<string, MentalCondition | undefined>();
@@ -663,6 +713,38 @@ export class RuntimeDO extends DurableObject {
       // In production: integrate with real auth system
       const role = url.searchParams.get("mock_role") || "power";
       return Response.json({ role });
+    }
+
+    // POST /api/chat - send message and get response (combines enqueue + messages)
+    if (req.method === "POST" && url.pathname === "/api/chat") {
+      const { conversationId, userId, text, agentId, workspace } = await req.json<any>();
+      const targetId = agentId ?? "assistant";
+      
+      // Ensure target agent exists
+      if (!this.agents.has(targetId)) {
+        return new Response("DO not found", { status: 404 });
+      }
+      
+      const __conv = conversationId ?? "default";
+      // Convert the user message into an INFORM from `userId` to the target agent
+      this.bus.send({
+        type: "INFORM",
+        src: userId ?? "user",
+        dst: targetId,
+        conversationId: __conv,
+        content: { kind: "INFORM", factText: text },
+      });
+      // Tick once (update → execute)
+      await this.tick();
+      return Response.json({ ok: true });
+    }
+
+    // GET /api/chat - retrieve messages for a conversation
+    if (req.method === "GET" && url.pathname === "/api/chat") {
+      const convo = url.searchParams.get("conversation") ?? "default";
+      const workspace = url.searchParams.get("workspace"); // workspace is for test isolation, not used in message filtering yet
+      const out = this.bus.listByConversation(convo);
+      return Response.json({ messages: out });
     }
 
     if (req.method === "POST" && url.pathname.endsWith("/enqueue")) {
@@ -1211,37 +1293,6 @@ export class RuntimeDO extends DurableObject {
     await this.ctx.storage.setAlarm(next * 1000);
   }
 
-  private initializeAssistant() {
-    const agentId = "assistant";
-    try {
-      const pc = new ProgramCompiler(agentId);
-      const spec = pc.compile(assistantProgram);
-      this.applyProgramSpec(agentId, spec, true, assistantProgram);
-
-      // Add initial beliefs if specified
-      if (spec.initialBeliefs.length > 0) {
-        const ctx = this.agents.get(agentId);
-        if (ctx) {
-          const now = nowSec();
-          for (const beliefText of spec.initialBeliefs) {
-            // Insert initial beliefs directly
-            this.sql.exec(
-              `INSERT INTO beliefs (id, agentId, text, assertedAt, current, source)
-               VALUES (?, ?, ?, ?, 1, 'initial')`,
-              crypto.randomUUID(),
-              agentId,
-              beliefText,
-              now
-            );
-          }
-        }
-      }
-    } catch (err) {
-      console.error("Failed to initialize assistant with DSL program:", err);
-      // Fallback: create assistant without program
-      this.ensureAgent(agentId);
-    }
-  }
 
   private async installProgram(
     agentId: string,
@@ -1261,7 +1312,6 @@ export class RuntimeDO extends DurableObject {
     let ctx = this.agents.get(agentId);
     if (!ctx) {
       const profile = opts?.profile ?? this.createDefaultProfile();
-      if (profile.allowedCaps.size === 0) profile.allowedCaps.add("respond");
       const caps = new ScopedCapabilityRegistry(this.globalCaps, profile);
       const beliefs = new BeliefStore(this.oracle, agentId, this.sql);
       const commitments = new CommitmentLedger(this.sql, agentId);
@@ -1440,7 +1490,44 @@ export class RuntimeDO extends DurableObject {
     }
   }
 
+  private async callLLMWithConfig(text: string, config: LLMConfig): Promise<string> {
+    try {
+      const res = await fetch(config.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${config.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: config.model ?? "openai/gpt-oss-20b",
+          messages: [{ role: "user", content: text }],
+          temperature: 0.3,
+        }),
+      });
+      if (!res.ok) {
+        console.error(`LLM API error: ${res.status} ${res.statusText}`);
+        return text; // Fallback to echo
+      }
+      const json = await res.json<{
+        output?: string;
+        choices?: { message?: { content?: string }; text?: string }[];
+      }>();
+      const candidate =
+        json.output?.trim?.() ??
+        json.choices?.[0]?.message?.content?.trim?.() ??
+        json.choices?.[0]?.text?.trim?.();
+      return candidate ?? text;
+    } catch (err) {
+      console.error('LLM call failed:', err);
+      return text;
+    }
+  }
+
   private async callLLMOrEcho(text: string): Promise<string> {
+    // Use configured sampler if available
+    if (this.llmSampler) {
+      return this.llmSampler(text);
+    }
     // Preserve test behavior unless configured
     if (!this.env.LLM_URL || !this.env.LLM_KEY) return text;
     try {
@@ -1451,7 +1538,7 @@ export class RuntimeDO extends DurableObject {
           authorization: `Bearer ${this.env.LLM_KEY}`,
         },
         body: JSON.stringify({
-          // Adjust payload to your provider. This shape works for many “chat” APIs.
+          // Adjust payload to your provider. This shape works for many "chat" APIs.
           model: this.env.LLM_MODEL ?? "openai/gpt-oss-20b",
           messages: [{ role: "user", content: text }],
           temperature: 0.3,

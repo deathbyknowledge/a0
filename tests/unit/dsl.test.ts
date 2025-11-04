@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { parseSExpr, ProgramCompiler, DslCommitRule, evaluateTimeExpr } from '../src/dsl';
-import type { Message } from '../src/types';
+import { parseSExpr, ProgramCompiler, DslCommitRule, evaluateTimeExpr } from '../../src/dsl';
+import type { Message } from '../../src/types';
 
 describe('dsl parsing', () => {
   it('parses basic s-expressions', () => {

@@ -3,7 +3,7 @@ import { defineConfig } from 'vitest/config';
 
 export default (defineWorkersConfig({
       test: {
-        include: ['test/**/*.test.ts'],
+        include: ['tests/**/*.test.ts'],
         deps: {
           optimizer: {
             ssr: {
@@ -18,7 +18,8 @@ export default (defineWorkersConfig({
           workers: {
             isolatedStorage: false,
             singleWorker: true,
-            wrangler: { configPath: './wrangler.jsonc' }
+            wrangler: { configPath: './wrangler.test.jsonc' },
+            main: './tests/test-worker.ts'
           }
         }
       },
