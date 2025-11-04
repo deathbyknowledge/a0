@@ -116,6 +116,63 @@ export interface DslCommitRuleSpec {
   effects: { agent: string; action: Action }[];
 }
 
+/**
+ * Parse a mental condition from S-expression format.
+ * Used by both DSL compilation and LLM output parsing.
+ * 
+ * @param s - S-expression representing a mental condition
+ * @param resolveAgent - Function to resolve agent identifiers (e.g., "myself" → actual ID)
+ * @param flattenText - Function to flatten nested S-expressions into text
+ * @param parseAction - Function to parse action S-expressions
+ */
+export function parseMentalCondition(
+  s: S,
+  resolveAgent: (a: S) => string,
+  flattenText: (s: S) => string,
+  parseAction: (s: S) => Action
+): MentalCondition {
+  if (s === undefined || s === null) return { kind: "TRUE" };
+  if (!Array.isArray(s)) {
+    const u = String(s).toUpperCase();
+    if (u === "TRUE" || u === "T") return { kind: "TRUE" };
+    // Treat any bare string as B("...")
+    return { kind: "B", queryText: String(s) };
+  }
+  const head = String(s[0]).toUpperCase();
+  if (head === "B") {
+    return { kind: "B", queryText: flattenText(s[1]) };
+  }
+  if (head === "CMT") {
+    const ag = resolveAgent(s[1]);
+    const action = parseAction((s as S[])[2]);
+    return { kind: "CMT", action: actionWithTo(action, ag) };
+  }
+  if (head === "AND") {
+    return {
+      kind: "AND",
+      children: (s.slice(1) as S[]).map((x) => 
+        parseMentalCondition(x, resolveAgent, flattenText, parseAction)
+      )
+    };
+  }
+  if (head === "OR") {
+    return {
+      kind: "OR",
+      children: (s.slice(1) as S[]).map((x) => 
+        parseMentalCondition(x, resolveAgent, flattenText, parseAction)
+      )
+    };
+  }
+  if (head === "NOT") {
+    return { 
+      kind: "NOT", 
+      child: parseMentalCondition(s[1] as S, resolveAgent, flattenText, parseAction) 
+    };
+  }
+  // default: B of flattened string
+  return { kind: "B", queryText: flattenText(s) };
+}
+
 /* =========================
    Compile DSL → runtime spec
    ========================= */
@@ -197,39 +254,12 @@ export class ProgramCompiler {
   }
 
   private parseMntlCond(s: S): MentalCondition {
-    if (s === undefined || s === null) return { kind: "TRUE" };
-    if (!Array.isArray(s)) {
-      const u = String(s).toUpperCase();
-      if (u === "TRUE" || u === "T") return { kind: "TRUE" };
-      // Treat any bare string as B("...")
-      return { kind: "B", queryText: String(s) };
-    }
-    const head = String(s[0]).toUpperCase();
-    if (head === "B") {
-      return { kind: "B", queryText: this.flattenText(s[1]) };
-    }
-    if (head === "CMT") {
-      const ag = this.resolveAgent(s[1]);
-      const action = this.parseAction((s as S[])[2]);
-      return { kind: "CMT", action: actionWithTo(action, ag) };
-    }
-    if (head === "AND") {
-      return {
-        kind: "AND",
-        children: (s.slice(1) as S[]).map((x) => this.parseMntlCond(x))
-      };
-    }
-    if (head === "OR") {
-      return {
-        kind: "OR",
-        children: (s.slice(1) as S[]).map((x) => this.parseMntlCond(x))
-      };
-    }
-    if (head === "NOT") {
-      return { kind: "NOT", child: this.parseMntlCond(s[1] as S) };
-    }
-    // default: B of flattened string
-    return { kind: "B", queryText: this.flattenText(s) };
+    return parseMentalCondition(
+      s,
+      (a) => this.resolveAgent(a),
+      (s) => this.flattenText(s),
+      (s) => this.parseAction(s)
+    );
   }
 
   private parseAction(s: S): Action {
@@ -450,10 +480,160 @@ export class DslCommitRule {
         return null;
       return env;
     } else {
-      // REQUEST/UNREQUEST: we won’t unify inner actions here to stay tiny; bind whole action as text
-      const key = String(pat[2]);
-      if (key.startsWith("?")) env[key] = JSON.stringify(msg.content);
-      return env;
+      // REQUEST/UNREQUEST: unify inner action structure
+      const actionPat = pat[2];
+      
+      // If pattern is just a variable, bind the whole action
+      if (!Array.isArray(actionPat)) {
+        const key = String(actionPat);
+        if (key.startsWith("?")) {
+          env[key] = JSON.stringify(msg.content.action);
+          return env;
+        }
+        return null;
+      }
+      
+      // Otherwise, unify structurally
+      const unifyResult = this.unifyActionPattern(actionPat, msg.content.action);
+      if (!unifyResult) return null;
+      
+      // Merge bindings
+      return { ...env, ...unifyResult };
+    }
+  }
+
+  /**
+   * Unify an action pattern with an actual action, extracting variable bindings.
+   * Returns null if unification fails, or a record of variable bindings if successful.
+   */
+  private unifyActionPattern(
+    pat: S,
+    action: any
+  ): Record<string, string> | null {
+    // If pattern is a variable, bind it
+    if (!Array.isArray(pat)) {
+      const key = String(pat);
+      if (key.startsWith("?")) {
+        return { [key]: JSON.stringify(action) };
+      }
+      // Non-variable pattern must match exactly
+      return String(pat) === String(action) ? {} : null;
+    }
+
+    // Action must be an object/structure
+    if (!action || typeof action !== 'object') return null;
+
+    // Pattern is [KIND, ...fields]
+    const patKind = String(pat[0]).toUpperCase();
+    const actKind = String(action.kind).toUpperCase();
+    
+    if (patKind !== actKind) return null;
+
+    const env: Record<string, string> = {};
+
+    switch (patKind) {
+      case "DO": {
+        // Pattern: (DO t name :arg val ...)
+        // Match name
+        if (pat.length > 2) {
+          const namePat = pat[2];
+          if (!Array.isArray(namePat)) {
+            const nameKey = String(namePat);
+            if (nameKey.startsWith("?")) {
+              env[nameKey] = action.name;
+            } else if (nameKey !== action.name) {
+              return null;
+            }
+          }
+        }
+        
+        // Match args - could be extended to unify individual arg patterns
+        // For now, just check if specified args match
+        if (pat.length > 3 && action.args) {
+          for (let i = 3; i < pat.length; i += 2) {
+            const argKey = String(pat[i]);
+            if (argKey.startsWith(":")) {
+              const argName = argKey.slice(1);
+              const argValPat = pat[i + 1];
+              const actualVal = action.args[argName];
+              
+              if (!Array.isArray(argValPat)) {
+                const valStr = String(argValPat);
+                if (valStr.startsWith("?")) {
+                  env[valStr] = String(actualVal ?? "");
+                } else if (valStr !== String(actualVal)) {
+                  return null;
+                }
+              }
+            }
+          }
+        }
+        return env;
+      }
+
+      case "INFORM": {
+        // Pattern: (INFORM t to text)
+        if (pat.length > 2) {
+          const toPat = pat[2];
+          if (!Array.isArray(toPat)) {
+            const toKey = String(toPat);
+            if (toKey.startsWith("?")) {
+              env[toKey] = action.to;
+            } else if (toKey !== action.to) {
+              return null;
+            }
+          }
+        }
+        
+        if (pat.length > 3) {
+          const textPat = this.flatten(pat[3]);
+          if (textPat.startsWith("?")) {
+            env[textPat] = action.factText;
+          } else if (textPat !== action.factText) {
+            return null;
+          }
+        }
+        return env;
+      }
+
+      case "REQUEST":
+      case "UNREQUEST": {
+        // Pattern: (REQUEST t to innerAction)
+        if (pat.length > 2) {
+          const toPat = pat[2];
+          if (!Array.isArray(toPat)) {
+            const toKey = String(toPat);
+            if (toKey.startsWith("?")) {
+              env[toKey] = action.to;
+            } else if (toKey !== action.to) {
+              return null;
+            }
+          }
+        }
+        
+        // Recursively unify inner action
+        if (pat.length > 3) {
+          const innerPat = pat[3];
+          const innerEnv = this.unifyActionPattern(innerPat, action.action);
+          if (!innerEnv) return null;
+          Object.assign(env, innerEnv);
+        }
+        return env;
+      }
+
+      case "REFRAIN": {
+        // Pattern: (REFRAIN innerAction)
+        if (pat.length > 1) {
+          const innerPat = pat[1];
+          const innerEnv = this.unifyActionPattern(innerPat, action.action);
+          if (!innerEnv) return null;
+          Object.assign(env, innerEnv);
+        }
+        return env;
+      }
+
+      default:
+        return null;
     }
   }
 

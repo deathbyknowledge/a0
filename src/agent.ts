@@ -7,12 +7,26 @@ import type {
   Truth,
   UnrequestContent,
 } from "./types";
-import { actionHash } from "./utils";
+import { actionKey, actionCancelKey } from "./utils";
 import type { DslEngine} from "./engine";
 import type { BeliefStore, CommitmentLedger } from "./stores";
-import { parseSExpr, ProgramCompiler, evaluateTimeExpr } from "./dsl";
+import { parseSExpr, ProgramCompiler, evaluateTimeExpr, parseMentalCondition } from "./dsl";
 import promptTemplate from "./prompts";
 import type { ScopedCapabilityRegistry } from "./runtime";
+
+/**
+ * Error thrown when a capability precondition is not met at execution time.
+ * This allows executeDue to distinguish between precondition failures and other errors.
+ */
+export class PreconditionFailedError extends Error {
+  constructor(
+    public readonly capabilityName: string,
+    public readonly result: Truth
+  ) {
+    super(`Precondition failed for capability '${capabilityName}': ${result}`);
+    this.name = 'PreconditionFailedError';
+  }
+}
 
 export class Agent {
   public lastTickAt = 0;
@@ -180,11 +194,16 @@ export class Agent {
           const [, cond, innerAction] = sexpr;
           const inner = this.parseActionSExpr(innerAction, now);
           if (!inner) return null;
-          // For now, parse cond as a simple mental condition
-          // This is simplified; full parsing would need the DSL parser's mental condition logic
+          // Parse mental condition using shared parser
+          const parsedCond = parseMentalCondition(
+            cond,
+            (a) => this.resolveAgentId(a),
+            (s) => this.flattenSExprText(s),
+            (s) => this.parseActionSExpr(s, now) as Action
+          );
           return {
             kind: "IF",
-            cond: { kind: "TRUE" }, // Simplified - would need full mental condition parsing
+            cond: parsedCond,
             action: inner
           };
         }
@@ -235,6 +254,25 @@ export class Agent {
         : typeof v === "number" ? v : String(v);
     }
     return args;
+  }
+
+  /**
+   * Resolve agent identifier (e.g., "me" or "myself" → agent ID)
+   */
+  private resolveAgentId(a: any): string {
+    const s = String(a);
+    if (s === "me" || s === "myself") return this.id;
+    return s;
+  }
+
+  /**
+   * Flatten S-expression into plain text
+   */
+  private flattenSExprText(s: any): string {
+    if (Array.isArray(s)) {
+      return s.map((x) => this.flattenSExprText(x)).join(" ");
+    }
+    return String(s);
   }
 
   /**
@@ -291,7 +329,8 @@ export class Agent {
         id: crypto.randomUUID(),
         toAgentId: this.id,
         payload: action,
-        actionHash: actionHash(action),
+        actionKey: actionKey(action),
+        actionCancelKey: actionCancelKey(action),
         dueAt,
         status: "pending",
         createdAt: now,
@@ -307,8 +346,8 @@ export class Agent {
     for (const m of inbox) {
       if (m.type === "INFORM") await this.beliefs.addGullibleFromInform(m);
       if (m.type === "UNREQUEST") {
-        const hash = actionHash((m.content as UnrequestContent).action);
-        this.commitments.cancelByHash(hash);
+        const cancelKey = actionCancelKey((m.content as UnrequestContent).action);
+        this.commitments.cancelByCancelKey(cancelKey);
       }
     }
   }
@@ -323,7 +362,8 @@ export class Agent {
         id: crypto.randomUUID(),
         toAgentId: this.id,
         payload: it.action,
-        actionHash: actionHash(it.action),
+        actionKey: actionKey(it.action),
+        actionCancelKey: actionCancelKey(it.action),
         dueAt: it.dueAt,
         status: "pending",
         createdAt: now,
@@ -370,8 +410,8 @@ export class Agent {
       case "B":
         return await this.beliefs.B(m.queryText, m.aboutTime);
       case "CMT": {
-        const hash = actionHash(m.action);
-        const exists = this.commitments.byHash(hash).length > 0;
+        const hash = actionKey(m.action);
+        const exists = this.commitments.byKey(hash).length > 0;
         return exists ? "T" : "F";
       }
       case "AND": {
@@ -451,7 +491,10 @@ export class Agent {
               v
             );
           } catch {}
-          if (v !== "T") return; // skip silently; in AGENT-0, IF/precond gate execution
+          if (v !== "T") {
+            // Throw error instead of silent return - marks commitment as failed
+            throw new PreconditionFailedError(a.name, v);
+          }
         }
         // Temporarily set conversationId for legacy capabilities
         this.currentConversationId = conversationId;
@@ -468,7 +511,8 @@ export class Agent {
           const inner: Commitment = {
             ...c,
             payload: a.action,
-            actionHash: actionHash(a.action),
+            actionKey: actionKey(a.action),
+            actionCancelKey: actionCancelKey(a.action),
           }
           await this.execAction(inner, now);
         }

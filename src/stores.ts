@@ -8,9 +8,10 @@ import type {
   InformContent,
   Message,
   Truth,
-  Commitment,
+  Commitment, 
+RefrainAction,
 } from "./types";
-import { nowSec } from "./utils";
+import { nowSec, actionCancelKey } from "./utils";
 
 export class BeliefStore {
   private beliefs: Belief[] = [];
@@ -199,13 +200,24 @@ export class CommitmentLedger {
     );
   }
 
-  byHash(hash: string): Commitment[] {
+  byKey(hash: string): Commitment[] {
     if (this.sql)
-      return this.fetchWhere(`status = 'pending' AND actionHash = ?`, [hash]);
+      return this.fetchWhere(`status = 'pending' AND actionKey = ?`, [hash]);
     return this.list.filter(
       (c) =>
         this.matchesScope(c) &&
-        c.actionHash === hash &&
+        c.actionKey === hash &&
+        c.status === "pending"
+    );
+  }
+
+  byCancelKey(hash: string): Commitment[] {
+    if (this.sql)
+      return this.fetchWhere(`status = 'pending' AND actionCancelKey = ?`, [hash]);
+    return this.list.filter(
+      (c) =>
+        this.matchesScope(c) &&
+        c.actionCancelKey === hash &&
         c.status === "pending"
     );
   }
@@ -215,7 +227,30 @@ export class CommitmentLedger {
       c.toAgentId = this.scopeAgentId;
     }
     const isRefrain = c.payload.kind === "REFRAIN";
-    const conflicts = this.byHash(c.actionHash).filter((x) => x.id !== c.id);
+    
+    // For REFRAIN, check conflicts using the inner action's cancel key
+    // For normal actions, check if any REFRAIN exists for this action
+    let checkKey = c.actionCancelKey;
+    if (isRefrain && (c.payload as RefrainAction) .action) {
+      checkKey = actionCancelKey((c.payload as RefrainAction).action);
+    }
+    
+    const conflicts = this.byCancelKey(checkKey).filter((x) => x.id !== c.id);
+    
+    // For normal action commitments, also check against REFRAINs with matching inner actions
+    if (!isRefrain) {
+      const refrainConflicts = this.pending().filter((x) => {
+        if (x.payload.kind === "REFRAIN" && x.payload.action) {
+          const innerKey = actionCancelKey(x.payload.action);
+          return innerKey === c.actionCancelKey;
+        }
+        return false;
+      });
+      if (refrainConflicts.length > 0) {
+        throw new Error("conflict: action vs existing REFRAIN");
+      }
+    }
+    
     if (isRefrain && conflicts.some((x) => x.payload.kind !== "REFRAIN")) {
       throw new Error("conflict: REFRAIN vs existing action");
     }
@@ -224,13 +259,14 @@ export class CommitmentLedger {
     }
     if (this.sql) {
       this.sql.exec(
-        `INSERT INTO commitments (id, toAgentId, payloadJson, actionHash, dueAt, status, createdAt, updatedAt, causeMsgId, conversationId)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO commitments (id, toAgentId, payloadJson, actionKey, actionCancelKey, dueAt, status, createdAt, updatedAt, causeMsgId, conversationId)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ...[
           c.id,
           c.toAgentId,
           JSON.stringify(c.payload),
-          c.actionHash,
+          c.actionKey,
+          c.actionCancelKey,
           c.dueAt,
           c.status,
           c.createdAt,
@@ -244,10 +280,10 @@ export class CommitmentLedger {
     }
   }
 
-  cancelByHash(hash: string): number {
+  cancelByKey(hash: string): number {
     if (this.sql) {
       const [clause, params] = this.applyScope(
-        `actionHash = ? AND status = 'pending'`,
+        `actionKey = ? AND status = 'pending'`,
         [hash]
       );
       const rows = this.sql
@@ -263,7 +299,37 @@ export class CommitmentLedger {
     for (const c of this.list) {
       if (
         this.matchesScope(c) &&
-        c.actionHash === hash &&
+        c.actionKey === hash &&
+        c.status === "pending"
+      ) {
+        c.status = "canceled";
+        c.updatedAt = nowSec();
+        n++;
+      }
+    }
+    return n;
+  }
+
+  cancelByCancelKey(hash: string): number {
+    if (this.sql) {
+      const [clause, params] = this.applyScope(
+        `actionCancelKey = ? AND status = 'pending'`,
+        [hash]
+      );
+      const rows = this.sql
+        .exec(
+          `UPDATE commitments SET status = 'canceled', updatedAt = ?
+           WHERE ${clause} RETURNING id`,
+          ...[nowSec(), ...params]
+        )
+        .toArray();
+      return rows.length;
+    }
+    let n = 0;
+    for (const c of this.list) {
+      if (
+        this.matchesScope(c) &&
+        c.actionCancelKey === hash &&
         c.status === "pending"
       ) {
         c.status = "canceled";
@@ -354,7 +420,8 @@ export class CommitmentLedger {
       id: r.id,
       toAgentId: r.toAgentId,
       payload: JSON.parse(r.payloadJson),
-      actionHash: r.actionHash,
+      actionKey: r.actionKey,
+      actionCancelKey: r.actionCancelKey,
       dueAt: r.dueAt,
       status: r.status,
       createdAt: r.createdAt,

@@ -5,7 +5,7 @@ export function nowSec(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-export function actionHash(a: Action): string {
+export function actionKey(a: Action): string {
   return `sha256:${stableStringify(a)}`;
 }
 
@@ -39,6 +39,6 @@ function stripT(x: any): any {
   return out;
 }
 
-export function actionCancelHash(a: Action): string {
+export function actionCancelKey(a: Action): string {
   return `sha256:${stableStringify(stripT(a))}`;
 }

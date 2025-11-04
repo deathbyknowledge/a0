@@ -41,7 +41,7 @@ AGENTS & PUBLIC CAPABILITIES DIRECTORY (discovery only):
 6) (IF mental_condition action)           ; schedule a conditional action
    Where mental_condition is any boolean combo of:
      (B fact)                             ; you believe fact
-     ((CMT agent) action)                 ; you are committed to agent to perform action
+     (CMT agent action)                   ; you are committed to agent to perform action
      NOT / AND / OR allowed
 === Rules you must follow ===
 - Honesty & capability: DO NOT commit to or accept actions you believe you are unable to perform. (Good-faith constraint)

@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { Agent } from '../../src/agent';
 import type { Message, Commitment, Action, Belief } from '../../src/types';
-import { actionHash } from '../../src/utils';
+import { actionKey, actionCancelKey } from '../../src/utils';
 import { DslEngine } from '../../src/engine';
 import type { DslCommitRuleSpec } from '../../src/dsl';
 
@@ -53,12 +53,15 @@ class StubBeliefs {
 class StubCommits {
   private commits: Commitment[] = [];
   constructor(private hashes: Set<string>) {}
-  byHash(h: string) { 
-    return this.commits.filter(c => c.actionHash === h && c.status === 'pending');
+  byKey(h: string) { 
+    return this.commits.filter(c => c.actionKey === h && c.status === 'pending');
+  }
+  byCancelKey(h: string) { 
+    return this.commits.filter(c => c.actionCancelKey === h && c.status === 'pending');
   }
   add(c: Commitment) {
     const isRefrain = c.payload.kind === 'REFRAIN';
-    const conflicts = this.byHash(c.actionHash).filter((x) => x.id !== c.id);
+    const conflicts = this.byCancelKey(c.actionCancelKey).filter((x) => x.id !== c.id);
     if (isRefrain && conflicts.some((x) => x.payload.kind !== 'REFRAIN')) {
       throw new Error('conflict: REFRAIN vs existing action');
     }
@@ -77,10 +80,20 @@ class StubCommits {
       c.updatedAt = now;
     }
   }
-  cancelByHash(hash: string) {
+  cancelByKey(hash: string) {
     let n = 0;
     for (const c of this.commits) {
-      if (c.actionHash === hash && c.status === 'pending') {
+      if (c.actionKey === hash && c.status === 'pending') {
+        c.status = 'canceled';
+        n++;
+      }
+    }
+    return n;
+  }
+  cancelByCancelKey(hash: string) {
+    let n = 0;
+    for (const c of this.commits) {
+      if (c.actionCancelKey === hash && c.status === 'pending') {
         c.status = 'canceled';
         n++;
       }
@@ -107,13 +120,15 @@ describe('Agent.evalMental', () => {
   it('evaluates CMT (commitment) mental condition', async () => {
     const beliefs = new StubBeliefs([]);
     const action: Action = { kind: 'DO', name: 'respond', args: { to: 'user' } };
-    const hash = actionHash(action);
+    const hash = actionKey(action);
+    const cancelHash = actionCancelKey(action);
     const commits = new StubCommits(new Set([hash]));
     commits.add({
       id: 'c1',
       toAgentId: 'assistant',
       payload: action,
-      actionHash: hash,
+      actionKey: hash,
+      actionCancelKey: cancelHash,
       dueAt: 100,
       status: 'pending',
       createdAt: 0,
@@ -158,13 +173,15 @@ describe('Agent.assimilateInbox', () => {
   it('cancels commitments from UNREQUEST messages', async () => {
     const beliefs = new StubBeliefs([]);
     const action: Action = { kind: 'DO', name: 'respond', args: { to: 'user' } };
-    const hash = actionHash(action);
+    const hash = actionKey(action);
+    const cancelHash = actionCancelKey(action);
     const commits = new StubCommits(new Set([hash]));
     commits.add({
       id: 'c1',
       toAgentId: 'assistant',
       payload: action,
-      actionHash: hash,
+      actionKey: hash,
+      actionCancelKey: cancelHash,
       dueAt: 100,
       status: 'pending',
       createdAt: 0,
@@ -185,7 +202,7 @@ describe('Agent.assimilateInbox', () => {
 
     await a.assimilateInbox([msg]);
     
-    expect(commits.byHash(hash).length).toBe(0); // Should be canceled
+    expect(commits.byCancelKey(cancelHash).length).toBe(0); // Should be canceled
   });
 });
 
@@ -219,8 +236,8 @@ describe('Agent.applyRules', () => {
     await a.applyProgram([msg], 100);
     
     const action: Action = { kind: 'DO', name: 'respond', args: { to: 'user' }, t: 100 };
-    const hash = actionHash(action);
-    expect(commits.byHash(hash).length).toBe(1);
+    const hash = actionKey(action);
+    expect(commits.byKey(hash).length).toBe(1);
   });
 
   it('respects capability preconditions', async () => {
@@ -249,8 +266,8 @@ describe('Agent.applyRules', () => {
     
     // Precondition not met, so no commitment should be created
     const action: Action = { kind: 'DO', name: 'respond', args: { to: 'user' }, t: 100 };
-    const hash = actionHash(action);
-    expect(commits.byHash(hash).length).toBe(0);
+    const hash = actionKey(action);
+    expect(commits.byKey(hash).length).toBe(0);
   });
 });
 
@@ -273,7 +290,8 @@ describe('Agent.executeDue', () => {
       id: 'c1',
       toAgentId: 'assistant',
       payload: action,
-      actionHash: actionHash(action),
+      actionKey: actionKey(action),
+      actionCancelKey: actionCancelKey(action),
       dueAt: 100,
       status: 'pending',
       createdAt: 90,
@@ -304,7 +322,8 @@ describe('Agent.executeDue', () => {
       id: 'c1',
       toAgentId: 'assistant',
       payload: action,
-      actionHash: actionHash(action),
+      actionKey: actionKey(action),
+      actionCancelKey: actionCancelKey(action),
       dueAt: 100,
       status: 'pending',
       createdAt: 90,
@@ -316,5 +335,86 @@ describe('Agent.executeDue', () => {
     
     // Should mark as failed, not throw
     expect(commits.due(110).length).toBe(0);
+  });
+
+  it('marks commitment as failed when precondition fails at execution time', async () => {
+    const beliefs = new StubBeliefs([]);
+    const commits = new StubCommits(new Set());
+    let capExecuted = false;
+    const caps = { 
+      get: (name: string) => name === 'restricted' ? { 
+        name: 'restricted',
+        precond: { kind: 'B', queryText: 'authorized' },
+        exec: async () => { capExecuted = true; } 
+      } : undefined 
+    };
+    
+    const a = new Agent('assistant', stubBus, beliefs as any, commits as any, caps as any);
+    
+    const action: Action = { kind: 'DO', name: 'restricted', args: {} };
+    const commitment: Commitment = {
+      id: 'c1',
+      toAgentId: 'assistant',
+      payload: action,
+      actionKey: actionKey(action),
+      actionCancelKey: actionCancelKey(action),
+      dueAt: 100,
+      status: 'pending',
+      createdAt: 90,
+      updatedAt: 90,
+    };
+    commits.add(commitment);
+
+    await a.executeDue(110);
+    
+    // Precondition not met, capability should NOT execute
+    expect(capExecuted).toBe(false);
+    // Commitment should be marked as failed (not executed)
+    const allCommits = (commits as any).commits as Commitment[];
+    expect(allCommits[0].status).toBe('failed');
+  });
+});
+
+describe('Agent IF condition parsing', () => {
+  it('parses IF with TRUE condition', () => {
+    const a = new Agent('assistant', stubBus, new StubBeliefs([]) as any, new StubCommits(new Set()) as any, { get: () => undefined } as any);
+    const actions = a.parseAgent0Text('(IF TRUE (DO now noop))', 100);
+    
+    expect(actions.length).toBe(1);
+    expect(actions[0].kind).toBe('IF');
+    expect((actions[0] as any).cond.kind).toBe('TRUE');
+  });
+
+  it('parses IF with B (belief) condition', () => {
+    const a = new Agent('assistant', stubBus, new StubBeliefs([]) as any, new StubCommits(new Set()) as any, { get: () => undefined } as any);
+    const actions = a.parseAgent0Text('(IF (B "user is authenticated") (DO now respond))', 100);
+    
+    expect(actions.length).toBe(1);
+    expect(actions[0].kind).toBe('IF');
+    const cond = (actions[0] as any).cond;
+    expect(cond.kind).toBe('B');
+    expect(cond.queryText).toBe('user is authenticated');
+  });
+
+  it('parses IF with AND condition', () => {
+    const a = new Agent('assistant', stubBus, new StubBeliefs([]) as any, new StubCommits(new Set()) as any, { get: () => undefined } as any);
+    const actions = a.parseAgent0Text('(IF (AND (B "condition1") (B "condition2")) (DO now act))', 100);
+    
+    expect(actions.length).toBe(1);
+    const cond = (actions[0] as any).cond;
+    expect(cond.kind).toBe('AND');
+    expect(cond.children.length).toBe(2);
+    expect(cond.children[0].kind).toBe('B');
+    expect(cond.children[1].kind).toBe('B');
+  });
+
+  it('parses IF with NOT condition', () => {
+    const a = new Agent('assistant', stubBus, new StubBeliefs([]) as any, new StubCommits(new Set()) as any, { get: () => undefined } as any);
+    const actions = a.parseAgent0Text('(IF (NOT (B "blocked")) (DO now proceed))', 100);
+    
+    expect(actions.length).toBe(1);
+    const cond = (actions[0] as any).cond;
+    expect(cond.kind).toBe('NOT');
+    expect(cond.child.kind).toBe('B');
   });
 });

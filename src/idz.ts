@@ -258,10 +258,15 @@ export class IdentityDiskSqlite implements IdentityDisk {
     if (!this.hnsw) throw new Error("IdentityDisk not initialized");
 
     const [vec] = await this.embeddingFn([entry.content]);
-    const id = Math.max(-1, this.size) + 1;
+    const result = this.sql.exec(
+      `INSERT INTO cf_agents_disk_${this.sanitizedName} (content, extra, embedding)
+       VALUES (?, ?, ?) RETURNING id`,
+      entry.content,
+      entry.extra ? JSON.stringify(entry.extra) : null,
+      toBlob(vec)
+    );
+    const id = Number(result.one().id);
     await this.hnsw.addPoint(id, vec);
-    // in-memory, so we don't really persist
-    this.persist(id, entry, vec);
     this.size += 1;
   }
 

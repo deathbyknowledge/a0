@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { BeliefStore, CommitmentLedger } from '../../src/stores';
-import type { Message, Commitment, Truth } from '../../src/types';
-import { nowSec } from '../../src/utils';
+import type { Message, Commitment, Truth, Action } from '../../src/types';
+import { nowSec, actionKey, actionCancelKey } from '../../src/utils';
 import type { LlmBeliefOracle, OracleVerdict } from '../../src/logic';
 
 class RecordingOracle implements LlmBeliefOracle {
@@ -96,10 +96,12 @@ describe('stores (in-memory fallback)', () => {
 
   it('CommitmentLedger add/due/cancel and REFRAIN conflicts', () => {
     const cl = new CommitmentLedger();
+    const payload: Action = { kind: 'DO', name: 'respond', args: { to: 'u' } };
     const base: Omit<Commitment, 'id'> = {
       toAgentId: 'assistant',
-      payload: { kind: 'DO', name: 'respond', args: { to: 'u' } },
-      actionHash: 'h1',
+      payload,
+      actionKey: actionKey(payload),
+      actionCancelKey: actionCancelKey(payload),
       dueAt: nowSec(),
       status: 'pending',
       createdAt: nowSec(),
@@ -109,13 +111,20 @@ describe('stores (in-memory fallback)', () => {
     const c1: Commitment = { ...base, id: 'c1' };
     cl.add(c1);
     expect(cl.due(nowSec()).length).toBe(1);
-    expect(cl.byHash('h1').length).toBe(1);
-    expect(cl.cancelByHash('h1')).toBe(1);
+    expect(cl.byKey(base.actionKey).length).toBe(1);
+    expect(cl.cancelByKey(base.actionKey)).toBe(1);
 
     // conflict: add REFRAIN when pending normal exists
     const c2: Commitment = { ...base, id: 'c2' };
     cl.add(c2);
-    const refrain: Commitment = { ...base, id: 'c3', payload: { kind: 'REFRAIN', action: base.payload }};
+    const refrainPayload: Action = { kind: 'REFRAIN', action: payload };
+    const refrain: Commitment = { 
+      ...base, 
+      id: 'c3', 
+      payload: refrainPayload,
+      actionKey: actionKey(refrainPayload),
+      actionCancelKey: actionCancelKey(refrainPayload)
+    };
     expect(() => cl.add(refrain)).toThrow();
   });
 });

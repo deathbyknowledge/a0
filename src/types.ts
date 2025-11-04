@@ -104,7 +104,8 @@ export interface Commitment {
   id: string;
   toAgentId: string;
   payload: Action;
-  actionHash: string;
+  actionKey: string;
+  actionCancelKey: string;
   dueAt: number;
   status: CommitmentStatus;
   createdAt: number;

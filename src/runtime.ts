@@ -11,7 +11,7 @@ import type {
   UnrequestContent,
   Commitment,
 } from "./types";
-import { actionHash, nowSec } from "./utils";
+import { actionKey, actionCancelKey, nowSec } from "./utils";
 import { Agent } from "./agent";
 import { DurableObject } from "cloudflare:workers";
 import { ProgramCompiler, type CompiledProgram } from "./dsl";
@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS commitments (
   id              TEXT PRIMARY KEY,
   toAgentId       TEXT NOT NULL,
   payloadJson     TEXT NOT NULL,
-  actionHash      TEXT NOT NULL,
+  actionKey       TEXT NOT NULL,
+  actionCancelKey TEXT NOT NULL,
   dueAt           INTEGER NOT NULL,
   status          TEXT NOT NULL CHECK (status IN ('pending','executed','canceled','failed')),
   createdAt       INTEGER NOT NULL,
@@ -69,7 +70,8 @@ CREATE TABLE IF NOT EXISTS commitments (
   conversationId  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_commitments_due ON commitments(status, dueAt);
-CREATE INDEX IF NOT EXISTS idx_commitments_hash ON commitments(actionHash, status);
+CREATE INDEX IF NOT EXISTS idx_commitments_hash ON commitments(actionKey, status);
+CREATE INDEX IF NOT EXISTS idx_commitments_cancel_hash ON commitments(actionCancelKey, status);
 
 -- Rule execution traces (for Rule Tracer)
 CREATE TABLE IF NOT EXISTS rule_traces (
@@ -362,9 +364,10 @@ export class RuntimeDO extends DurableObject {
     } else if (this.env.LLM_URL && this.env.LLM_KEY) {
       // Fallback to env vars
       this.llmSampler = async (prompt: string) => {
-        return this.callLLMOrEcho(prompt);
+        return this.callLLM(prompt);
       };
     }
+    // No default echo sampler - tests must explicitly configure llmSampler in RuntimeConfig
     
     // Initialize configured agents
     if (config.agents) {
@@ -771,6 +774,32 @@ export class RuntimeDO extends DurableObject {
       const convo = url.searchParams.get("conversation") ?? "default";
       const out = this.bus.listByConversation(convo);
       return Response.json({ messages: out });
+    }
+
+    // GET /api/messages/:id/commitments - get commitments caused by a specific message
+    const msgCommitmentsMatch = url.pathname.match(/^\/api\/messages\/(\d+)\/commitments$/);
+    if (req.method === "GET" && msgCommitmentsMatch) {
+      const msgId = parseInt(msgCommitmentsMatch[1], 10);
+      const rows = this.sql.exec(
+        `SELECT * FROM commitments WHERE causeMsgId = ? ORDER BY dueAt ASC`,
+        msgId
+      ).toArray() as any[];
+      
+      const commitments = rows.map((r) => ({
+        id: r.id,
+        toAgentId: r.toAgentId,
+        payload: JSON.parse(r.payloadJson),
+        actionKey: r.actionKey,
+        actionCancelKey: r.actionCancelKey,
+        dueAt: r.dueAt,
+        status: r.status,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        causeMsgId: r.causeMsgId ?? undefined,
+        conversationId: r.conversationId ?? undefined,
+      }));
+      
+      return Response.json({ commitments });
     }
 
     if (req.method === "GET" && url.pathname.endsWith("/agents")) {
@@ -1284,7 +1313,7 @@ export class RuntimeDO extends DurableObject {
       // Also schedule based on timegrain for periodic ticks
       // Even without commitments, agents should tick to process inbox and evaluate rules
       const deltaSec = Math.max(1, Math.ceil(ctx.profile.timegrainMs / 1000));
-      const nextTick = (ctx.agent.lastTickAt ?? now) + deltaSec;
+      const nextTick = Math.min((ctx.agent.lastTickAt ?? now) + deltaSec, now + 1);
       times.push(nextTick);
     }
 
@@ -1422,7 +1451,7 @@ export class RuntimeDO extends DurableObject {
           inbox,
           agentsDirectory,
           conversationId: inbox[inbox.length - 1]?.conversationId,
-          llmCaller: (prompt) => this.callLLMOrEcho(prompt)
+          llmCaller: this.llmSampler!
         });
       }
       
@@ -1477,7 +1506,7 @@ export class RuntimeDO extends DurableObject {
           inbox: [], // No new messages in inner loop
           agentsDirectory,
           conversationId: due[0]?.conversationId,
-          llmCaller: (prompt) => this.callLLMOrEcho(prompt)
+          llmCaller: this.llmSampler!
         });
         iteration++;
       } else {
@@ -1523,13 +1552,11 @@ export class RuntimeDO extends DurableObject {
     }
   }
 
-  private async callLLMOrEcho(text: string): Promise<string> {
-    // Use configured sampler if available
-    if (this.llmSampler) {
-      return this.llmSampler(text);
+  private async callLLM(text: string): Promise<string> {
+    if (!this.env.LLM_URL || !this.env.LLM_KEY) {
+      throw new Error('LLM_URL and LLM_KEY environment variables must be set for LLM sampling');
     }
-    // Preserve test behavior unless configured
-    if (!this.env.LLM_URL || !this.env.LLM_KEY) return text;
+    
     try {
       const res = await fetch(this.env.LLM_URL, {
         method: "POST",
@@ -1538,24 +1565,35 @@ export class RuntimeDO extends DurableObject {
           authorization: `Bearer ${this.env.LLM_KEY}`,
         },
         body: JSON.stringify({
-          // Adjust payload to your provider. This shape works for many "chat" APIs.
           model: this.env.LLM_MODEL ?? "openai/gpt-oss-20b",
           messages: [{ role: "user", content: text }],
           temperature: 0.3,
         }),
       });
-      if (!res.ok) return "a";
+      
+      if (!res.ok) {
+        const errorText = await res.text();
+        throw new Error(`LLM API returned ${res.status}: ${errorText}`);
+      }
+      
       const json = await res.json<{
         output?: string;
         choices?: { message?: { content?: string }; text?: string }[];
       }>();
+      
       const candidate =
         json.output?.trim?.() ??
         json.choices?.[0]?.message?.content?.trim?.() ??
         json.choices?.[0]?.text?.trim?.();
-      return candidate ?? text;
-    } catch {
-      return text;
+      
+      if (!candidate) {
+        throw new Error('LLM returned empty response');
+      }
+      
+      return candidate;
+    } catch (err) {
+      console.error('LLM call failed:', err);
+      throw err;
     }
   }
 
@@ -1567,14 +1605,14 @@ export class RuntimeDO extends DurableObject {
     reason: string;
     capableResult?: "T" | "F" | "U";
     conflicts?: Commitment[];
-    actionHash?: string;
+    actionKey?: string;
   }> {
     const ctx = this.agents.get(agentId);
     if (!ctx) {
       return { wouldCommit: false, reason: "Agent not found" };
     }
 
-    const hash = actionHash(action);
+    const hash = actionKey(action);
 
     // Check if it's a DO action - needs capability check
     if (action.kind === "DO") {
@@ -1583,7 +1621,7 @@ export class RuntimeDO extends DurableObject {
         return {
           wouldCommit: false,
           reason: `Capability '${action.name}' not found`,
-          actionHash: hash,
+          actionKey: hash,
         };
       }
 
@@ -1595,15 +1633,18 @@ export class RuntimeDO extends DurableObject {
             wouldCommit: false,
             reason: `Capability precondition failed: ${result}`,
             capableResult: result,
-            actionHash: hash,
+            actionKey: hash,
           };
         }
       }
     }
 
+    // For REFRAIN conflicts, use cancelKey instead of actionKey (time-independent)
+    const cancelHash = actionCancelKey(action);
+    
     // Check for REFRAIN conflicts
     if (action.kind !== "REFRAIN") {
-      const existingCommitments = ctx.commitments.byHash(hash);
+      const existingCommitments = ctx.commitments.byCancelKey(cancelHash);
       const refrainConflicts = existingCommitments.filter(
         (c) => c.payload.kind === "REFRAIN"
       );
@@ -1612,14 +1653,14 @@ export class RuntimeDO extends DurableObject {
           wouldCommit: false,
           reason: "Action conflicts with existing REFRAIN commitment",
           conflicts: refrainConflicts,
-          actionHash: hash,
+          actionKey: hash,
         };
       }
     }
 
     // Check for action vs REFRAIN conflict
     if (action.kind === "REFRAIN") {
-      const existingCommitments = ctx.commitments.byHash(hash);
+      const existingCommitments = ctx.commitments.byCancelKey(cancelHash);
       const actionConflicts = existingCommitments.filter(
         (c) => c.payload.kind !== "REFRAIN"
       );
@@ -1628,27 +1669,27 @@ export class RuntimeDO extends DurableObject {
           wouldCommit: false,
           reason: "REFRAIN conflicts with existing action commitment",
           conflicts: actionConflicts,
-          actionHash: hash,
+          actionKey: hash,
         };
       }
     }
 
     // Check for CMT in mental conditions (would prevent if action is already committed)
     // This is implicit - just informational
-    const existingCommitments = ctx.commitments.byHash(hash);
+    const existingCommitments = ctx.commitments.byKey(hash);
     if (existingCommitments.length > 0 && action.kind !== "REFRAIN") {
       return {
         wouldCommit: true,
         reason: "Would commit (note: action already has pending commitments)",
         conflicts: existingCommitments,
-        actionHash: hash,
+        actionKey: hash,
       };
     }
 
     return {
       wouldCommit: true,
       reason: "Would commit successfully",
-      actionHash: hash,
+      actionKey: hash,
     };
   }
 }

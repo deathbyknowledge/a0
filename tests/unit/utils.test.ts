@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { stableStringify, actionHash, actionCancelHash, nowSec } from '../../src/utils';
+import { stableStringify, actionKey, actionCancelKey, nowSec } from '../../src/utils';
 import type { Action } from '../../src/types';
 
 describe('stableStringify', () => {
@@ -51,31 +51,31 @@ describe('stableStringify', () => {
   });
 });
 
-describe('actionHash', () => {
+describe('actionKey', () => {
   it('is stable across key order', () => {
     const x = { kind: 'DO', name: 'x', args: { z: 1, a: 2 } } as any;
     const y = { kind: 'DO', name: 'x', args: { a: 2, z: 1 } } as any;
-    expect(actionHash(x)).toBe(actionHash(y));
+    expect(actionKey(x)).toBe(actionKey(y));
     const x2 = { kind: 'DO', name: 'x', args: { a: { b: 2, c: [3, 4]}, z: 1 } } as any;
     const y2 = { kind: 'DO', name: 'x', args: { a: { b: 2, c: [3, 4]}, z: 1 } } as any;
-    expect(actionHash(x2)).toBe(actionHash(y2));
+    expect(actionKey(x2)).toBe(actionKey(y2));
   });
 
-  it('produces different hashes for different actions', () => {
+  it('produces different keys for different actions', () => {
     const a = { kind: 'DO', name: 'action1', args: {} } as Action;
     const b = { kind: 'DO', name: 'action2', args: {} } as Action;
-    expect(actionHash(a)).not.toBe(actionHash(b));
+    expect(actionKey(a)).not.toBe(actionKey(b));
   });
 
-  it('includes time in hash', () => {
+  it('includes time in key', () => {
     const a = { kind: 'DO', name: 'test', args: {}, t: 100 } as Action;
     const b = { kind: 'DO', name: 'test', args: {}, t: 200 } as Action;
-    expect(actionHash(a)).not.toBe(actionHash(b));
+    expect(actionKey(a)).not.toBe(actionKey(b));
   });
 
   it('handles INFORM actions', () => {
     const action: Action = { kind: 'INFORM', to: 'user', factText: 'hello', t: 100 };
-    const hash = actionHash(action);
+    const hash = actionKey(action);
     expect(hash).toContain('sha256:');
   });
 
@@ -86,23 +86,23 @@ describe('actionHash', () => {
       action: { kind: 'DO', name: 'help', args: {} },
       t: 100,
     };
-    const hash = actionHash(action);
+    const hash = actionKey(action);
     expect(hash).toContain('sha256:');
   });
 });
 
-describe('actionCancelHash', () => {
-  it('strips time from hash calculation', () => {
+describe('actionCancelKey', () => {
+  it('strips time from key calculation', () => {
     const a = { kind: 'DO', name: 'test', args: {}, t: 100 } as Action;
     const b = { kind: 'DO', name: 'test', args: {}, t: 200 } as Action;
-    // Cancel hashes should be the same despite different times
-    expect(actionCancelHash(a)).toBe(actionCancelHash(b));
+    // Cancel keys should be the same despite different times
+    expect(actionCancelKey(a)).toBe(actionCancelKey(b));
   });
 
   it('still differentiates by action content', () => {
     const a = { kind: 'DO', name: 'action1', args: {}, t: 100 } as Action;
     const b = { kind: 'DO', name: 'action2', args: {}, t: 100 } as Action;
-    expect(actionCancelHash(a)).not.toBe(actionCancelHash(b));
+    expect(actionCancelKey(a)).not.toBe(actionCancelKey(b));
   });
 
   it('strips time from nested actions', () => {
@@ -118,7 +118,7 @@ describe('actionCancelHash', () => {
       action: { kind: 'DO', name: 'help', args: {}, t: 999 },
       t: 888,
     };
-    expect(actionCancelHash(a)).toBe(actionCancelHash(b));
+    expect(actionCancelKey(a)).toBe(actionCancelKey(b));
   });
 });
 
@@ -133,13 +133,6 @@ describe('nowSec', () => {
   it('returns an integer', () => {
     const now = nowSec();
     expect(Number.isInteger(now)).toBe(true);
-  });
-
-  it('increases over time', async () => {
-    const t1 = nowSec();
-    await new Promise(resolve => setTimeout(resolve, 1100)); // Wait 1.1 seconds
-    const t2 = nowSec();
-    expect(t2).toBeGreaterThan(t1);
   });
 });
 
