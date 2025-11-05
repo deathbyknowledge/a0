@@ -3,36 +3,37 @@ import { SELF } from "cloudflare:test";
 
 describe("runtime integration (workers pool)", () => {
   it(
-    "handles POST /api/chat with proper tick/alarm flow",
+    "handles POST /api/messages with proper tick/alarm flow",
     async () => {
       const conversationId = "conv-e2e-tick-test";
       const workspace = "test-tick-workspace";
 
       // Step 1: Send user message
-      const postRes = await SELF.fetch("http://e2e.local/api/chat", {
+      const postRes = await SELF.fetch("http://e2e.local/api/messages", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          src: "user",
+          dst: "assistant",
+          type: "INFORM",
           conversationId,
-          userId: "user",
-          text: "hello",
-          workspace,
+          content: { kind: "INFORM", factText: "hello" },
         }),
       });
       if (!postRes.ok) {
         const text = await postRes.text();
-        throw new Error(`POST /api/chat failed: ${postRes.status} ${text}`);
+        throw new Error(`POST /api/messages failed: ${postRes.status} ${text}`);
       }
       const postJson = await postRes.json<any>();
       expect(postJson.ok).toBe(true);
 
       // Step 2: Verify messages were created (user INFORM + assistant INFORM)
       const getRes = await SELF.fetch(
-        `http://e2e.local/api/chat?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspace)}`
+        `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}`
       );
       if (!getRes.ok) {
         const text = await getRes.text();
-        throw new Error(`GET /api/chat failed: ${getRes.status} ${text}`);
+        throw new Error(`GET /api/messages failed: ${getRes.status} ${text}`);
       }
       const data = await getRes.json<any>();
       const messages = data.messages as any[];
@@ -64,14 +65,15 @@ describe("runtime integration (workers pool)", () => {
       const agentId = "assistant";
 
       // Step 1: Send user message (creates commitment)
-      const postRes = await SELF.fetch("http://e2e.local/api/chat", {
+      const postRes = await SELF.fetch("http://e2e.local/api/messages", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          src: "user",
+          dst: agentId,
+          type: "INFORM",
           conversationId,
-          userId: "user",
-          text: "test commitment",
-          workspace,
+          content: { kind: "INFORM", factText: "test commitment" },
         }),
       });
       expect(postRes.ok).toBe(true);
@@ -96,7 +98,7 @@ describe("runtime integration (workers pool)", () => {
       );
       expect(doCommitment).toBeDefined();
 
-      // Should be executed (tick already ran in POST /api/chat)
+      // Should be executed (tick already ran in POST /api/messages)
       expect(doCommitment.status).toBe("executed");
     },
     { timeout: 10000 }
@@ -123,32 +125,32 @@ describe("runtime integration (workers pool)", () => {
     const progJson = await progRes.json<any>();
     expect(progJson.ok).toBe(true);
 
-    const chatRes = await SELF.fetch("http://e2e.local/api/chat", {
+    const chatRes = await SELF.fetch("http://e2e.local/api/messages", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
+        src: "user",
+        dst: agentId,
+        type: "INFORM",
         conversationId,
-        userId: "user",
-        text: "ping",
-        agentId,
-        workspace: workspaceId,
+        content: { kind: "INFORM", factText: "ping" },
       }),
     });
     if (!chatRes.ok) {
       const text = await chatRes.text();
       throw new Error(
-        `POST /api/chat (agent) failed: ${chatRes.status} ${text}`
+        `POST /api/messages (agent) failed: ${chatRes.status} ${text}`
       );
     }
     const chatJson = await chatRes.json<any>();
     expect(chatJson.ok).toBe(true);
 
     const messagesRes = await SELF.fetch(
-      `http://e2e.local/api/chat?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspaceId)}`
+      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}`
     );
     if (!messagesRes.ok) {
       const text = await messagesRes.text();
-      throw new Error(`GET /api/chat failed: ${messagesRes.status} ${text}`);
+      throw new Error(`GET /api/messages failed: ${messagesRes.status} ${text}`);
     }
     const messagesData = await messagesRes.json<any>();
     const messages = messagesData.messages as any[];
@@ -210,22 +212,22 @@ describe("runtime integration (workers pool)", () => {
 
     // Send message to verify it works
     const conversationId = "conv-new-agent";
-    const chatRes = await SELF.fetch("http://e2e.local/api/chat", {
+    const chatRes = await SELF.fetch("http://e2e.local/api/messages", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
+        src: "user",
+        dst: agentId,
+        type: "INFORM",
         conversationId,
-        userId: "user",
-        text: "test",
-        agentId,
-        workspace: workspaceId,
+        content: { kind: "INFORM", factText: "test" },
       }),
     });
     expect(chatRes.ok).toBe(true);
 
     // Verify response
     const messagesRes = await SELF.fetch(
-      `http://e2e.local/api/chat?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspaceId)}`
+      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspaceId)}`
     );
     const messagesData = await messagesRes.json<any>();
     const messages = messagesData.messages as any[];
@@ -278,20 +280,20 @@ describe("runtime integration (workers pool)", () => {
 
     // Verify updated program works
     const conversationId = "conv-update-test";
-    await SELF.fetch("http://e2e.local/api/chat", {
+    await SELF.fetch("http://e2e.local/api/messages", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
+        src: "user",
+        dst: agentId,
+        type: "INFORM",
         conversationId,
-        userId: "user",
-        text: "test update",
-        agentId,
-        workspace: workspaceId,
+        content: { kind: "INFORM", factText: "test update" },
       }),
     });
 
     const messagesRes = await SELF.fetch(
-      `http://e2e.local/api/chat?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspaceId)}`
+      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspaceId)}`
     );
     const messagesData = await messagesRes.json<any>();
     const messages = messagesData.messages as any[];
@@ -357,15 +359,15 @@ describe("runtime integration (workers pool)", () => {
     });
 
     // Send message
-    await SELF.fetch("http://e2e.local/api/chat", {
+    await SELF.fetch("http://e2e.local/api/messages", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
+        src: "user",
+        dst: agentId,
+        type: "INFORM",
         conversationId,
-        userId: "user",
-        text: "test time",
-        agentId,
-        workspace: workspaceId,
+        content: { kind: "INFORM", factText: "test time" },
       }),
     });
 
@@ -413,21 +415,21 @@ describe("runtime integration (workers pool)", () => {
     });
 
     // Send message
-    await SELF.fetch("http://e2e.local/api/chat", {
+    await SELF.fetch("http://e2e.local/api/messages", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
+        src: "user",
+        dst: agentId,
+        type: "INFORM",
         conversationId,
-        userId: "user",
-        text: "hybrid test",
-        agentId,
-        workspace: workspaceId,
+        content: { kind: "INFORM", factText: "hybrid test" },
       }),
     });
 
     // Verify response
     const messagesRes = await SELF.fetch(
-      `http://e2e.local/api/chat?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspaceId)}`
+      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspaceId)}`
     );
     const messagesData = await messagesRes.json<any>();
     const messages = messagesData.messages as any[];

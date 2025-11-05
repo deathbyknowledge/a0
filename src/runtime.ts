@@ -718,36 +718,66 @@ export class RuntimeDO extends DurableObject {
       return Response.json({ role });
     }
 
-    // POST /api/chat - send message and get response (combines enqueue + messages)
-    if (req.method === "POST" && url.pathname === "/api/chat") {
-      const { conversationId, userId, text, agentId, workspace } = await req.json<any>();
-      const targetId = agentId ?? "assistant";
+    // POST /api/messages - send any message type to the bus
+    if (req.method === "POST" && url.pathname === "/api/messages") {
+      const { src, dst, type, conversationId, content, aboutTime } = await req.json<any>();
       
-      // Ensure target agent exists
-      if (!this.agents.has(targetId)) {
-        return new Response("DO not found", { status: 404 });
+      // Validate required fields
+      if (!src || !dst || !type || !conversationId) {
+        return new Response("Missing required fields: src, dst, type, conversationId", { status: 400 });
       }
       
-      const __conv = conversationId ?? "default";
-      // Convert the user message into an INFORM from `userId` to the target agent
-      this.bus.send({
-        type: "INFORM",
-        src: userId ?? "user",
-        dst: targetId,
-        conversationId: __conv,
-        content: { kind: "INFORM", factText: text },
+      // Validate message type
+      if (!["INFORM", "REQUEST", "UNREQUEST"].includes(type)) {
+        return new Response("Invalid message type. Must be INFORM, REQUEST, or UNREQUEST", { status: 400 });
+      }
+      
+      // Ensure target agent exists
+      if (!this.agents.has(dst)) {
+        return new Response(`Agent not found: ${dst}`, { status: 404 });
+      }
+      
+      // Send message to bus
+      const msg = this.bus.send({
+        type,
+        src,
+        dst,
+        conversationId,
+        content,
+        aboutTime,
       });
+      
       // Tick once (update → execute)
       await this.tick();
-      return Response.json({ ok: true });
+      return Response.json({ ok: true, messageId: msg.id });
     }
 
-    // GET /api/chat - retrieve messages for a conversation
-    if (req.method === "GET" && url.pathname === "/api/chat") {
-      const convo = url.searchParams.get("conversation") ?? "default";
-      const workspace = url.searchParams.get("workspace"); // workspace is for test isolation, not used in message filtering yet
-      const out = this.bus.listByConversation(convo);
-      return Response.json({ messages: out });
+    // GET /api/messages - retrieve messages for a conversation
+    if (req.method === "GET" && url.pathname === "/api/messages") {
+      const convo = url.searchParams.get("conversation");
+      const agentFilter = url.searchParams.get("agent");
+      const limitStr = url.searchParams.get("limit");
+      
+      if (!convo) {
+        return new Response("Missing required parameter: conversation", { status: 400 });
+      }
+      
+      let messages = this.bus.listByConversation(convo);
+      
+      // Optional agent filter
+      if (agentFilter) {
+        messages = messages.filter(m => m.src === agentFilter || m.dst === agentFilter);
+      }
+      
+      // Optional limit
+      if (limitStr) {
+        const limit = parseInt(limitStr, 10);
+        if (!isNaN(limit) && limit > 0) {
+          messages = messages.slice(-limit);
+        }
+      }
+      
+      return Response.json({ messages });
     }
 
     if (req.method === "POST" && url.pathname.endsWith("/enqueue")) {
@@ -768,12 +798,6 @@ export class RuntimeDO extends DurableObject {
       // Tick once (update → execute)
       await this.tick();
       return Response.json({ ok: true });
-    }
-
-    if (req.method === "GET" && url.pathname.endsWith("/messages")) {
-      const convo = url.searchParams.get("conversation") ?? "default";
-      const out = this.bus.listByConversation(convo);
-      return Response.json({ messages: out });
     }
 
     // GET /api/messages/:id/commitments - get commitments caused by a specific message

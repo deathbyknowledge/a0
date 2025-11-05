@@ -1,11 +1,7 @@
 {
   "compilerOptions": {
     "target": "ES2021",
-    "lib": [
-      "ES2022",
-      "DOM",
-      "DOM.Iterable"
-    ],
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "jsx": "react-jsx",
     "module": "ES2022",
     "moduleResolution": "bundler",
@@ -21,7 +17,15 @@
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
     "strict": true,
-    "skipLibCheck": true,
+    "skipLibCheck": true
   },
-  "include": ["src", "test", "client", "./a0.d.ts", "./worker-configuration.d.ts"]
+  "include": [
+    "src",
+    "test",
+    "client",
+    "examples",
+    "examples/**/*.a0",
+    "./a0.d.ts",
+    "./worker-configuration.d.ts"
+  ]
 }

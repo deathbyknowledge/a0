@@ -1,0 +1,35 @@
+{
+  "author": "sjames@cloudflare.com",
+  "keywords": [],
+  "name": "@cloudflare/runtime",
+  "private": true,
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "preview": "vite preview",
+    "deploy": "vite build && wrangler deploy",
+    "types": "wrangler types --include-runtime false",
+    "test": "vitest run --sequence.concurrent true",
+    "test:watch": "vitest",
+    "test:unit": "vitest run --exclude tests/integration/**",
+    "test:e2e": "vitest run tests/integration/**"
+  },
+  "type": "module",
+  "dependencies": {
+    "hnsw": "^1.0.3",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "a0": "file:../../"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^1.0.0",
+    "@cloudflare/vitest-pool-workers": "^0.10.3",
+    "@types/node": "^24.9.2",
+    "@types/react": "^18.3.5",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "vite": "^6.1.0",
+    "vitest": "^2.1.1",
+    "wrangler": "^4.45.3"
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "compatibility_date": "2025-03-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"],
+  },
+  "rules": [
+    {
+      "type": "Text",
+      "globs": ["**/*.a0"],
+      "fallthrough": true,
+    },
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "class_name": "Runtime",
+        "name": "RUNTIME",
+      },
+    ],
+  },
+  "r2_buckets": [
+    {
+      "binding": "FS",
+      "bucket_name": "runtime-bucket",
+    },
+  ],
+  "main": "src/worker.ts",
+  "migrations": [
+    {
+      "new_sqlite_classes": ["Runtime"],
+      "tag": "v1",
+    },
+  ],
+  "name": "agentos",
+}
