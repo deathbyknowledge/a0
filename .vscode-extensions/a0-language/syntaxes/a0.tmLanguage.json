@@ -1,0 +1,124 @@
+{
+  "name": "Agent Zero (A0)",
+  "scopeName": "source.a0",
+  "fileTypes": ["a0"],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#variables"
+    },
+    {
+      "include": "#functions"
+    },
+    {
+      "include": "#constants"
+    },
+    {
+      "include": "#parentheses"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.semicolon.a0",
+          "match": ";;.*$"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.a0",
+          "match": "\\b(commit|initial|beliefs|capabilities|rules|commitment|myself|DO|now|INFORM|TRUE|FALSE|NOT|AND|OR)\\b"
+        },
+        {
+          "name": "keyword.other.a0",
+          "match": "\\b(timegrain|llm-sampling)\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.assignment.a0",
+          "match": ":="
+        },
+        {
+          "name": "keyword.operator.colon.a0",
+          "match": ":"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.a0",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.a0",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.a0",
+          "match": "\\b\\d+(\\.\\d+)?\\b"
+        }
+      ]
+    },
+    "variables": {
+      "patterns": [
+        {
+          "name": "variable.parameter.a0",
+          "match": "\\?\\w+"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.a0",
+          "match": "\\b(respond|echo|fetch|plan)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.a0",
+          "match": "\\b(true|false|TRUE|FALSE)\\b"
+        }
+      ]
+    },
+    "parentheses": {
+      "patterns": [
+        {
+          "name": "punctuation.section.parens.a0",
+          "match": "[()]"
+        }
+      ]
+    }
+  }
+}
+

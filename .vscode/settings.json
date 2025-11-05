@@ -1,0 +1,63 @@
+{
+  "files.associations": {
+    "*.a0": "a0"
+  },
+  "extensions.experimental.customLocalExtensionPaths": [
+    ".vscode-extensions"
+  ],
+  "editor.tokenColorCustomizations": {
+    "textMateRules": [
+      {
+        "scope": "comment.line.semicolon.a0",
+        "settings": {
+          "foreground": "#6A9955",
+          "fontStyle": "italic"
+        }
+      },
+      {
+        "scope": "keyword.control.a0",
+        "settings": {
+          "foreground": "#569CD6",
+          "fontStyle": "bold"
+        }
+      },
+      {
+        "scope": "keyword.other.a0",
+        "settings": {
+          "foreground": "#C586C0"
+        }
+      },
+      {
+        "scope": "string.quoted.double.a0",
+        "settings": {
+          "foreground": "#CE9178"
+        }
+      },
+      {
+        "scope": "variable.parameter.a0",
+        "settings": {
+          "foreground": "#9CDCFE"
+        }
+      },
+      {
+        "scope": "entity.name.function.a0",
+        "settings": {
+          "foreground": "#DCDCAA"
+        }
+      },
+      {
+        "scope": "constant.numeric.a0",
+        "settings": {
+          "foreground": "#B5CEA8"
+        }
+      },
+      {
+        "scope": "constant.language.boolean.a0",
+        "settings": {
+          "foreground": "#569CD6"
+        }
+      }
+    ]
+  }
+}
+

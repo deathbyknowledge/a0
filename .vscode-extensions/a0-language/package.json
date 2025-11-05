@@ -1,0 +1,29 @@
+{
+  "name": "a0-language",
+  "displayName": "Agent Zero Language Support",
+  "description": "Syntax highlighting for .a0 agent program files",
+  "version": "1.0.0",
+  "publisher": "aop",
+  "engines": {
+    "vscode": "^1.50.0"
+  },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "a0",
+        "aliases": ["Agent Zero", "a0"],
+        "extensions": [".a0"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "a0",
+        "scopeName": "source.a0",
+        "path": "./syntaxes/a0.tmLanguage.json"
+      }
+    ]
+  }
+}
+
