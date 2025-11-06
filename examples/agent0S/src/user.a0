@@ -1,0 +1,8 @@
+(timegrain := 2500)
+(capabilities := (sendUser TRUE))
+
+(commit (?who INFORM ?text) TRUE
+    (myself (DO now sendUser :from ?who :text ?text)))
+
+(commit (?who REQUEST ?text) TRUE
+    (myself (DO now sendUser :from ?who :text ?text)))
