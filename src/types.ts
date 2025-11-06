@@ -98,7 +98,7 @@ export interface Belief {
   agentId: string;
 }
 
-export type CommitmentStatus = "pending" | "executed" | "canceled" | "failed";
+export type CommitmentStatus = "pending" | "executing" | "executed" | "canceled" | "failed";
 
 export interface Commitment {
   id: string;

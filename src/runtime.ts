@@ -23,8 +23,6 @@ import type { RuntimeConfig, LLMConfig, OracleConfig } from "./config";
  * ========================= */
 
 class Bus {
-  private seq = 0;
-  private inboxes = new Map<string, Message[]>();
   constructor(private sql: SqlStorage) {
     this.sql.exec(`
     -- Messages (speech acts)
@@ -63,7 +61,7 @@ CREATE TABLE IF NOT EXISTS commitments (
   actionKey       TEXT NOT NULL,
   actionCancelKey TEXT NOT NULL,
   dueAt           INTEGER NOT NULL,
-  status          TEXT NOT NULL CHECK (status IN ('pending','executed','canceled','failed')),
+  status          TEXT NOT NULL CHECK (status IN ('pending','executing','executed','canceled','failed')),
   createdAt       INTEGER NOT NULL,
   updatedAt       INTEGER NOT NULL,
   causeMsgId      INTEGER,
@@ -72,20 +70,6 @@ CREATE TABLE IF NOT EXISTS commitments (
 CREATE INDEX IF NOT EXISTS idx_commitments_due ON commitments(status, dueAt);
 CREATE INDEX IF NOT EXISTS idx_commitments_hash ON commitments(actionKey, status);
 CREATE INDEX IF NOT EXISTS idx_commitments_cancel_hash ON commitments(actionCancelKey, status);
-
--- Rule execution traces (for Rule Tracer)
-CREATE TABLE IF NOT EXISTS rule_traces (
-  id           TEXT PRIMARY KEY,
-  agentId      TEXT NOT NULL,
-  ruleIndex    INTEGER NOT NULL,
-  tickAt       INTEGER NOT NULL,
-  msgcondMatches TEXT, -- JSON array of envs
-  mentalResult TEXT,   -- T/F/U
-  mentalExplanation TEXT,
-  effectsCommitted INTEGER NOT NULL,
-  whyNotReason TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_rule_traces_agent ON rule_traces(agentId, tickAt DESC);
 
 -- Oracle verdict logs
 CREATE TABLE IF NOT EXISTS oracle_logs (
@@ -100,40 +84,6 @@ CREATE TABLE IF NOT EXISTS oracle_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_oracle_logs_agent ON oracle_logs(agentId, timestamp DESC);
 
--- Contradiction queue
-CREATE TABLE IF NOT EXISTS contradiction_queue (
-  id           TEXT PRIMARY KEY,
-  agentId      TEXT NOT NULL,
-  newBeliefId  TEXT NOT NULL,
-  conflictingBeliefId TEXT NOT NULL,
-  status       TEXT NOT NULL, -- 'pending' | 'resolved'
-  resolution   TEXT, -- 'keep_new' | 'keep_old' | 'negate' | 'retract'
-  queuedAt     INTEGER NOT NULL,
-  resolvedAt   INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_contradiction_queue_agent ON contradiction_queue(agentId, status);
-
--- Belief state transition events (for timeline)
-CREATE TABLE IF NOT EXISTS belief_events (
-  id           TEXT PRIMARY KEY,
-  agentId      TEXT NOT NULL,
-  beliefId     TEXT NOT NULL,
-  action       TEXT NOT NULL, -- 'insert' | 'retract'
-  timestamp    INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_belief_events_agent_ts ON belief_events(agentId, timestamp DESC);
-
--- Commitment state transition events (for timeline)
-CREATE TABLE IF NOT EXISTS commitment_events (
-  id           TEXT PRIMARY KEY,
-  commitmentId TEXT NOT NULL,
-  agentId      TEXT NOT NULL,
-  fromStatus   TEXT,
-  toStatus     TEXT NOT NULL,
-  timestamp    INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_commitment_events_agent_ts ON commitment_events(agentId, timestamp DESC);
-
 -- Capability precondition checks (for Capabilities tab)
 CREATE TABLE IF NOT EXISTS capability_checks (
   id           TEXT PRIMARY KEY,
@@ -143,6 +93,7 @@ CREATE TABLE IF NOT EXISTS capability_checks (
   result       TEXT NOT NULL, -- T/F/U
   oracleLogId  TEXT
 );
+
 CREATE INDEX IF NOT EXISTS idx_capability_checks_agent ON capability_checks(agentId, capabilityName, timestamp DESC);
 `);
   }
@@ -309,7 +260,8 @@ export class RuntimeDO extends DurableObject {
     super(ctx, env);
     // Oracle will be initialized from config in initializeFromConfig()
     // Temporary default until config is applied
-    this.oracle = env.LLM_URL && env.LLM_KEY
+    this.oracle =
+      env.LLM_URL && env.LLM_KEY
         ? new LLMOracle({ LLM_URL: env.LLM_URL, LLM_KEY: env.LLM_KEY })
         : new MockOracle();
     this.sql = ctx.storage.sql;
@@ -319,7 +271,7 @@ export class RuntimeDO extends DurableObject {
     this.loadPersistedAgents();
     // Config will be applied by initializeFromConfig() called from factory
   }
-  
+
   /**
    * Initialize runtime from user-provided config.
    * Called by the factory after construction.
@@ -329,7 +281,7 @@ export class RuntimeDO extends DurableObject {
     for (const cap of config.capabilities) {
       this.globalCaps.register(cap);
     }
-    
+
     // Set up Oracle with separate config (or fallback to agent LLM config)
     if (config.oracle) {
       // Use dedicated oracle config
@@ -352,7 +304,7 @@ export class RuntimeDO extends DurableObject {
       // No LLM config at all - use MockOracle
       this.oracle = new MockOracle();
     }
-    
+
     // Set up LLM sampler for agent reasoning
     if (config.llmSampler) {
       this.llmSampler = config.llmSampler;
@@ -368,24 +320,29 @@ export class RuntimeDO extends DurableObject {
       };
     }
     // No default echo sampler - tests must explicitly configure llmSampler in RuntimeConfig
-    
+
     // Initialize configured agents
     if (config.agents) {
       for (const agentConfig of config.agents) {
         try {
           const pc = new ProgramCompiler(agentConfig.id);
           const spec = pc.compile(agentConfig.programSource);
-          
+
           // Validate LLM config if agent uses llm-sampling
           if (spec.llmSamplingEnabled && !this.llmSampler) {
             throw new Error(
               `Agent '${agentConfig.id}' has llm-sampling enabled but no LLM configuration provided. ` +
-              `Provide llm config, llmSampler function, or set LLM_URL/LLM_KEY env vars.`
+                `Provide llm config, llmSampler function, or set LLM_URL/LLM_KEY env vars.`
             );
           }
-          
-          this.applyProgramSpec(agentConfig.id, spec, true, agentConfig.programSource);
-          
+
+          this.applyProgramSpec(
+            agentConfig.id,
+            spec,
+            true,
+            agentConfig.programSource
+          );
+
           // Add initial beliefs if specified
           if (spec.initialBeliefs.length > 0) {
             const ctx = this.agents.get(agentConfig.id);
@@ -512,7 +469,12 @@ export class RuntimeDO extends DurableObject {
       `INSERT INTO agents (id, timegrain_ms, llm_sampling, program_source)
        VALUES (?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET timegrain_ms = excluded.timegrain_ms, llm_sampling = excluded.llm_sampling, program_source = excluded.program_source`,
-      ...[agentId, profile.timegrainMs, profile.llmSamplingEnabled ? 1 : 0, profile.programSource ?? null]
+      ...[
+        agentId,
+        profile.timegrainMs,
+        profile.llmSamplingEnabled ? 1 : 0,
+        profile.programSource ?? null,
+      ]
     );
     this.sql.exec(`DELETE FROM agent_capabilities WHERE agent_id = ?`, agentId);
     for (const name of profile.allowedCaps) {
@@ -710,33 +672,32 @@ export class RuntimeDO extends DurableObject {
       return Response.json({ ok: true });
     }
 
-    // GET /api/user/role - mock role for MVP (query param based)
-    if (req.method === "GET" && url.pathname === "/api/user/role") {
-      // For MVP: check query param, default to 'power'
-      // In production: integrate with real auth system
-      const role = url.searchParams.get("mock_role") || "power";
-      return Response.json({ role });
-    }
-
     // POST /api/messages - send any message type to the bus
     if (req.method === "POST" && url.pathname === "/api/messages") {
-      const { src, dst, type, conversationId, content, aboutTime } = await req.json<any>();
-      
+      const { src, dst, type, conversationId, content, aboutTime } =
+        await req.json<any>();
+
       // Validate required fields
       if (!src || !dst || !type || !conversationId) {
-        return new Response("Missing required fields: src, dst, type, conversationId", { status: 400 });
+        return new Response(
+          "Missing required fields: src, dst, type, conversationId",
+          { status: 400 }
+        );
       }
-      
+
       // Validate message type
       if (!["INFORM", "REQUEST", "UNREQUEST"].includes(type)) {
-        return new Response("Invalid message type. Must be INFORM, REQUEST, or UNREQUEST", { status: 400 });
+        return new Response(
+          "Invalid message type. Must be INFORM, REQUEST, or UNREQUEST",
+          { status: 400 }
+        );
       }
-      
+
       // Ensure target agent exists
       if (!this.agents.has(dst)) {
         return new Response(`Agent not found: ${dst}`, { status: 404 });
       }
-      
+
       // Send message to bus
       const msg = this.bus.send({
         type,
@@ -746,7 +707,7 @@ export class RuntimeDO extends DurableObject {
         content,
         aboutTime,
       });
-      
+
       // Tick once (update → execute)
       await this.tick();
       return Response.json({ ok: true, messageId: msg.id });
@@ -757,18 +718,22 @@ export class RuntimeDO extends DurableObject {
       const convo = url.searchParams.get("conversation");
       const agentFilter = url.searchParams.get("agent");
       const limitStr = url.searchParams.get("limit");
-      
+
       if (!convo) {
-        return new Response("Missing required parameter: conversation", { status: 400 });
+        return new Response("Missing required parameter: conversation", {
+          status: 400,
+        });
       }
-      
+
       let messages = this.bus.listByConversation(convo);
-      
+
       // Optional agent filter
       if (agentFilter) {
-        messages = messages.filter(m => m.src === agentFilter || m.dst === agentFilter);
+        messages = messages.filter(
+          (m) => m.src === agentFilter || m.dst === agentFilter
+        );
       }
-      
+
       // Optional limit
       if (limitStr) {
         const limit = parseInt(limitStr, 10);
@@ -776,55 +741,10 @@ export class RuntimeDO extends DurableObject {
           messages = messages.slice(-limit);
         }
       }
-      
+
       return Response.json({ messages });
     }
 
-    if (req.method === "POST" && url.pathname.endsWith("/enqueue")) {
-      const { conversationId, userId, text, agentId } = await req.json<any>();
-      // MVP: Role enforcement placeholder - all roles can INFORM for now
-      // Future: restrict based on query param mock_role or real auth
-      const targetId = agentId ?? "assistant";
-      this.ensureAgent(targetId);
-      const __conv = conversationId ?? "default";
-      // Convert the user message into an INFORM from `userId` to the target agent
-      this.bus.send({
-        type: "INFORM",
-        src: userId ?? "user",
-        dst: targetId,
-        conversationId: __conv,
-        content: { kind: "INFORM", factText: text },
-      });
-      // Tick once (update → execute)
-      await this.tick();
-      return Response.json({ ok: true });
-    }
-
-    // GET /api/messages/:id/commitments - get commitments caused by a specific message
-    const msgCommitmentsMatch = url.pathname.match(/^\/api\/messages\/(\d+)\/commitments$/);
-    if (req.method === "GET" && msgCommitmentsMatch) {
-      const msgId = parseInt(msgCommitmentsMatch[1], 10);
-      const rows = this.sql.exec(
-        `SELECT * FROM commitments WHERE causeMsgId = ? ORDER BY dueAt ASC`,
-        msgId
-      ).toArray() as any[];
-      
-      const commitments = rows.map((r) => ({
-        id: r.id,
-        toAgentId: r.toAgentId,
-        payload: JSON.parse(r.payloadJson),
-        actionKey: r.actionKey,
-        actionCancelKey: r.actionCancelKey,
-        dueAt: r.dueAt,
-        status: r.status,
-        createdAt: r.createdAt,
-        updatedAt: r.updatedAt,
-        causeMsgId: r.causeMsgId ?? undefined,
-        conversationId: r.conversationId ?? undefined,
-      }));
-      
-      return Response.json({ commitments });
-    }
 
     if (req.method === "GET" && url.pathname.endsWith("/agents")) {
       return Response.json({
@@ -977,25 +897,6 @@ export class RuntimeDO extends DurableObject {
       });
     }
 
-    // GET /api/agents/:id/rules/traces
-    const tracesMatch = url.pathname.match(
-      /\/api\/agents\/([^\/]+)\/rules\/traces$/
-    );
-    if (req.method === "GET" && tracesMatch) {
-      const agentId = tracesMatch[1];
-      const limit = parseInt(url.searchParams.get("limit") || "50", 10);
-
-      const traces = this.sql
-        .exec(
-          `SELECT * FROM rule_traces WHERE agentId = ? ORDER BY tickAt DESC LIMIT ?`,
-          agentId,
-          limit
-        )
-        .toArray();
-
-      return Response.json({ traces });
-    }
-
     // GET /api/agents/:id/capabilities
     const capsMatch = url.pathname.match(
       /\/api\/agents\/([^\/]+)\/capabilities$/
@@ -1021,15 +922,6 @@ export class RuntimeDO extends DurableObject {
 
     // POST /api/dry-run - preview commit decision without persisting
     if (req.method === "POST" && url.pathname === "/api/dry-run") {
-      // MVP: Mock role check via query param
-      const role = url.searchParams.get("mock_role") || "power";
-      if (role === "operator") {
-        return new Response(
-          "Operator role not allowed for dry-run. Power role required.",
-          { status: 403 }
-        );
-      }
-
       const { agentId, action } = await req.json<any>();
       if (!agentId || !action) {
         return new Response("Missing agentId or action", { status: 400 });
@@ -1044,30 +936,6 @@ export class RuntimeDO extends DurableObject {
       const result = await this.dryRunAction(agentId, action);
       return Response.json(result);
     }
-
-    // // GET /api/oracle/config - get current oracle configuration
-    // if (req.method === "GET" && url.pathname === "/api/oracle/config") {
-    //   const config = this.oracle.getConfig();
-    //   return Response.json({ config });
-    // }
-
-    // // PUT /api/oracle/config - update oracle configuration
-    // if (req.method === "PUT" && url.pathname === "/api/oracle/config") {
-    //   const { config } = await req.json<any>();
-    //   if (!config) {
-    //     return new Response("Missing config", { status: 400 });
-    //   }
-    //   this.oracle.updateConfig(config);
-
-    //   // Broadcast config update
-    //   this.broadcast({
-    //     type: "oracle_config_updated",
-    //     config: this.oracle.getConfig(),
-    //     timestamp: nowSec(),
-    //   });
-
-    //   return Response.json({ ok: true, config: this.oracle.getConfig() });
-    // }
 
     // GET /api/oracle/logs - fetch oracle verdict logs
     if (req.method === "GET" && url.pathname === "/api/oracle/logs") {
@@ -1101,225 +969,6 @@ export class RuntimeDO extends DurableObject {
       return Response.json({ logs });
     }
 
-    // GET /api/contradictions - fetch pending contradictions
-    if (req.method === "GET" && url.pathname === "/api/contradictions") {
-      const agentId = url.searchParams.get("agent");
-
-      let query = "SELECT * FROM contradiction_queue WHERE status = 'pending'";
-      const params: any[] = [];
-
-      if (agentId) {
-        query += " AND agentId = ?";
-        params.push(agentId);
-      }
-
-      query += " ORDER BY queuedAt DESC";
-
-      const queue = this.sql.exec(query, ...params).toArray();
-
-      // Enrich with belief details
-      const enriched = queue.map((item: any) => {
-        const newBelief = this.sql
-          .exec("SELECT * FROM beliefs WHERE id = ?", item.newBeliefId)
-          .one();
-        const conflictingBelief = this.sql
-          .exec("SELECT * FROM beliefs WHERE id = ?", item.conflictingBeliefId)
-          .one();
-
-        return {
-          ...item,
-          newBelief,
-          conflictingBelief,
-        };
-      });
-
-      return Response.json({ queue: enriched });
-    }
-
-    // POST /api/contradictions/:id/resolve - resolve a contradiction
-    if (
-      req.method === "POST" &&
-      url.pathname.match(/^\/api\/contradictions\/[^/]+\/resolve$/)
-    ) {
-      const id = url.pathname.split("/")[3];
-      const { resolution, preview } = await req.json<any>();
-
-      if (!resolution) {
-        return new Response("Missing resolution", { status: 400 });
-      }
-
-      // Fetch contradiction
-      const item = this.sql
-        .exec(
-          "SELECT * FROM contradiction_queue WHERE id = ? AND status = 'pending'",
-          id
-        )
-        .one() as any;
-
-      if (!item) {
-        return new Response("Contradiction not found or already resolved", {
-          status: 404,
-        });
-      }
-
-      const newBelief = this.sql
-        .exec("SELECT * FROM beliefs WHERE id = ?", item.newBeliefId)
-        .one() as any;
-
-      const conflictingBelief = this.sql
-        .exec("SELECT * FROM beliefs WHERE id = ?", item.conflictingBeliefId)
-        .one() as any;
-
-      // Calculate belief deltas
-      const deltas: any = {
-        before: {
-          [item.newBeliefId]: newBelief?.current ? "current" : "not current",
-          [item.conflictingBeliefId]: conflictingBelief?.current
-            ? "current"
-            : "not current",
-        },
-        after: {} as any,
-      };
-
-      switch (resolution) {
-        case "keep_new":
-          deltas.after[item.newBeliefId] = "current";
-          deltas.after[item.conflictingBeliefId] = "not current";
-          break;
-        case "keep_old":
-          deltas.after[item.newBeliefId] = "not current";
-          deltas.after[item.conflictingBeliefId] = "current";
-          break;
-        case "negate":
-          deltas.after[item.newBeliefId] = "not current";
-          deltas.after[item.conflictingBeliefId] = "not current";
-          break;
-        case "retract":
-          deltas.after[item.newBeliefId] = "deleted";
-          deltas.after[item.conflictingBeliefId] = "deleted";
-          break;
-        default:
-          return new Response("Invalid resolution", { status: 400 });
-      }
-
-      // If preview mode, just return deltas
-      if (preview) {
-        return Response.json({ deltas, newBelief, conflictingBelief });
-      }
-
-      // Apply resolution
-      const now = nowSec();
-
-      switch (resolution) {
-        case "keep_new":
-          this.sql.exec(
-            "UPDATE beliefs SET current = 0 WHERE id = ?",
-            item.conflictingBeliefId
-          );
-          this.sql.exec(
-            "UPDATE beliefs SET current = 1 WHERE id = ?",
-            item.newBeliefId
-          );
-          break;
-        case "keep_old":
-          this.sql.exec(
-            "UPDATE beliefs SET current = 0 WHERE id = ?",
-            item.newBeliefId
-          );
-          this.sql.exec(
-            "UPDATE beliefs SET current = 1 WHERE id = ?",
-            item.conflictingBeliefId
-          );
-          break;
-        case "negate":
-          this.sql.exec(
-            "UPDATE beliefs SET current = 0 WHERE id = ?",
-            item.newBeliefId
-          );
-          this.sql.exec(
-            "UPDATE beliefs SET current = 0 WHERE id = ?",
-            item.conflictingBeliefId
-          );
-          break;
-        case "retract":
-          this.sql.exec("DELETE FROM beliefs WHERE id = ?", item.newBeliefId);
-          this.sql.exec(
-            "DELETE FROM beliefs WHERE id = ?",
-            item.conflictingBeliefId
-          );
-          break;
-      }
-
-      // Mark contradiction as resolved
-      this.sql.exec(
-        "UPDATE contradiction_queue SET status = 'resolved', resolution = ?, resolvedAt = ? WHERE id = ?",
-        resolution,
-        now,
-        id
-      );
-
-      // Broadcast update
-      this.broadcast({
-        type: "contradiction_resolved",
-        contradictionId: id,
-        resolution,
-        timestamp: now,
-      });
-
-      return Response.json({ ok: true, deltas });
-    }
-
-    // GET /api/timeline - unified event stream
-    if (req.method === "GET" && url.pathname === "/api/timeline") {
-      const agentId = url.searchParams.get("agent");
-      const from = parseInt(url.searchParams.get("from") || "0", 10);
-      const to = parseInt(
-        url.searchParams.get("to") || String(nowSec() + 1000),
-        10
-      );
-
-      // Query messages
-      let messagesQuery = `SELECT id, type, src, dst, sentAt as timestamp, 'message' as eventType, contentJson as data FROM messages WHERE sentAt >= ? AND sentAt <= ?`;
-      const params: any[] = [from, to];
-      if (agentId) {
-        messagesQuery += ` AND (src = ? OR dst = ?)`;
-        params.push(agentId, agentId);
-      }
-
-      const messages = this.sql.exec(messagesQuery, ...params).toArray();
-
-      // Query belief events
-      let beliefQuery = `SELECT id, agentId, beliefId, action, timestamp, 'belief_event' as eventType FROM belief_events WHERE timestamp >= ? AND timestamp <= ?`;
-      const beliefParams: any[] = [from, to];
-      if (agentId) {
-        beliefQuery += ` AND agentId = ?`;
-        beliefParams.push(agentId);
-      }
-
-      const beliefEvents = this.sql
-        .exec(beliefQuery, ...beliefParams)
-        .toArray();
-
-      // Query commitment events
-      let commitmentQuery = `SELECT id, agentId, commitmentId, fromStatus, toStatus, timestamp, 'commitment_event' as eventType FROM commitment_events WHERE timestamp >= ? AND timestamp <= ?`;
-      const commitmentParams: any[] = [from, to];
-      if (agentId) {
-        commitmentQuery += ` AND agentId = ?`;
-        commitmentParams.push(agentId);
-      }
-
-      const commitmentEvents = this.sql
-        .exec(commitmentQuery, ...commitmentParams)
-        .toArray();
-
-      // Combine and sort
-      const events = [...messages, ...beliefEvents, ...commitmentEvents].sort(
-        (a: any, b: any) => a.timestamp - b.timestamp
-      );
-
-      return Response.json({ events });
-    }
-
     return new Response("DO not found", { status: 404 });
   }
 
@@ -1337,7 +986,10 @@ export class RuntimeDO extends DurableObject {
       // Also schedule based on timegrain for periodic ticks
       // Even without commitments, agents should tick to process inbox and evaluate rules
       const deltaSec = Math.max(1, Math.ceil(ctx.profile.timegrainMs / 1000));
-      const nextTick = Math.min((ctx.agent.lastTickAt ?? now) + deltaSec, now + 1);
+      const nextTick = Math.min(
+        (ctx.agent.lastTickAt ?? now) + deltaSec,
+        now + 1
+      );
       times.push(nextTick);
     }
 
@@ -1345,7 +997,6 @@ export class RuntimeDO extends DurableObject {
     const next = Math.min(...times);
     await this.ctx.storage.setAlarm(next * 1000);
   }
-
 
   private async installProgram(
     agentId: string,
@@ -1446,15 +1097,19 @@ export class RuntimeDO extends DurableObject {
   private async tick() {
     console.log("tick");
     const now = nowSec();
-    
+
     // Build agents directory for LLM sampling
     const agentsDirectory = new Map<string, string[]>();
     for (const [id, ctx] of this.agents.entries()) {
       agentsDirectory.set(id, ctx.caps.allowed());
     }
-    
+
     for (const [agentId, ctx] of this.agents) {
       const inbox = this.bus.drainInbox(agentId, 512);
+      console.log(
+        `[tick] Agent ${agentId} received ${inbox.length} messages:`,
+        inbox.map((m) => ({ id: m.id, type: m.type, from: m.src }))
+      );
 
       // Broadcast inbox messages
       for (const msg of inbox) {
@@ -1463,10 +1118,13 @@ export class RuntimeDO extends DurableObject {
 
       // 1. Assimilate inbox (update beliefs, cancel commitments)
       await ctx.agent.assimilateInbox(inbox);
-      
+
       // 2. Apply DSL program rules
+      console.log(
+        `[tick] Agent ${agentId} applying program with ${inbox.length} messages`
+      );
       await ctx.agent.applyProgram(inbox, now);
-      
+
       // 3. LLM sampling trigger: new messages arrived
       if (inbox.length > 0 && ctx.agent.llmSamplingEnabled) {
         await ctx.agent.sampleLLM({
@@ -1475,10 +1133,10 @@ export class RuntimeDO extends DurableObject {
           inbox,
           agentsDirectory,
           conversationId: inbox[inbox.length - 1]?.conversationId,
-          llmCaller: this.llmSampler!
+          llmCaller: this.llmSampler!,
         });
       }
-      
+
       // 4. Execute due commitments (includes inner loop for DO actions)
       await this.executeDueWithSampling(ctx, now, agentsDirectory);
 
@@ -1498,30 +1156,45 @@ export class RuntimeDO extends DurableObject {
   ): Promise<void> {
     const MAX_ITERATIONS = 10;
     let iteration = 0;
-    
+
     while (iteration < MAX_ITERATIONS) {
       const due = ctx.commitments.due(now);
       if (due.length === 0) break;
-      
+
       let hadDoAction = false;
-      
+
+      // Mark all due commitments as 'executing' BEFORE starting any execution
+      // This prevents race conditions where a new tick sees them as 'pending'
       for (const c of due) {
+        ctx.commitments.updateStatus(c.id, "executing" as any, now);
+      }
+
+      for (const c of due) {
+        console.log(`[executeDueWithSampling] Executing commitment:`, {
+          id: c.id,
+          agentId: ctx.agent.id,
+          action: c.payload,
+          status: c.status,
+        });
         let ok = true;
         try {
           // Check if this is a DO action
           const isDoAction = c.payload.kind === "DO";
           if (isDoAction) hadDoAction = true;
-          
+
           await ctx.agent.execAction(c, now);
         } catch (err) {
           ok = false;
           console.warn(`Action execution failed for ${ctx.agent.id}:`, err);
         }
-        
+
         // Update commitment status
+        console.log(
+          `[executeDueWithSampling] Updating commitment ${c.id} status to ${ok ? "executed" : "failed"}`
+        );
         ctx.commitments.updateStatus(c.id, ok ? "executed" : "failed", now);
       }
-      
+
       // Inner loop: if we executed DO actions and LLM sampling is enabled, re-sample
       if (hadDoAction && ctx.agent.llmSamplingEnabled) {
         await ctx.agent.sampleLLM({
@@ -1530,20 +1203,25 @@ export class RuntimeDO extends DurableObject {
           inbox: [], // No new messages in inner loop
           agentsDirectory,
           conversationId: due[0]?.conversationId,
-          llmCaller: this.llmSampler!
+          llmCaller: this.llmSampler!,
         });
         iteration++;
       } else {
         break; // No DO actions or sampling disabled, exit loop
       }
     }
-    
+
     if (iteration >= MAX_ITERATIONS) {
-      console.warn(`Agent ${ctx.agent.id} hit max iterations (${MAX_ITERATIONS}) in inner loop`);
+      console.warn(
+        `Agent ${ctx.agent.id} hit max iterations (${MAX_ITERATIONS}) in inner loop`
+      );
     }
   }
 
-  private async callLLMWithConfig(text: string, config: LLMConfig): Promise<string> {
+  private async callLLMWithConfig(
+    text: string,
+    config: LLMConfig
+  ): Promise<string> {
     try {
       const res = await fetch(config.url, {
         method: "POST",
@@ -1571,16 +1249,18 @@ export class RuntimeDO extends DurableObject {
         json.choices?.[0]?.text?.trim?.();
       return candidate ?? text;
     } catch (err) {
-      console.error('LLM call failed:', err);
+      console.error("LLM call failed:", err);
       return text;
     }
   }
 
   private async callLLM(text: string): Promise<string> {
     if (!this.env.LLM_URL || !this.env.LLM_KEY) {
-      throw new Error('LLM_URL and LLM_KEY environment variables must be set for LLM sampling');
+      throw new Error(
+        "LLM_URL and LLM_KEY environment variables must be set for LLM sampling"
+      );
     }
-    
+
     try {
       const res = await fetch(this.env.LLM_URL, {
         method: "POST",
@@ -1594,29 +1274,29 @@ export class RuntimeDO extends DurableObject {
           temperature: 0.3,
         }),
       });
-      
+
       if (!res.ok) {
         const errorText = await res.text();
         throw new Error(`LLM API returned ${res.status}: ${errorText}`);
       }
-      
+
       const json = await res.json<{
         output?: string;
         choices?: { message?: { content?: string }; text?: string }[];
       }>();
-      
+
       const candidate =
         json.output?.trim?.() ??
         json.choices?.[0]?.message?.content?.trim?.() ??
         json.choices?.[0]?.text?.trim?.();
-      
+
       if (!candidate) {
-        throw new Error('LLM returned empty response');
+        throw new Error("LLM returned empty response");
       }
-      
+
       return candidate;
     } catch (err) {
-      console.error('LLM call failed:', err);
+      console.error("LLM call failed:", err);
       throw err;
     }
   }
@@ -1665,7 +1345,7 @@ export class RuntimeDO extends DurableObject {
 
     // For REFRAIN conflicts, use cancelKey instead of actionKey (time-independent)
     const cancelHash = actionCancelKey(action);
-    
+
     // Check for REFRAIN conflicts
     if (action.kind !== "REFRAIN") {
       const existingCommitments = ctx.commitments.byCancelKey(cancelHash);

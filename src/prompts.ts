@@ -61,10 +61,10 @@ AGENTS & PUBLIC CAPABILITIES DIRECTORY (discovery only):
 
 === Examples (NOT to be repeated verbatim) ===
 ; Inform another agent of a fact you believe:
-; (INFORM now planner ({{NOW_ISO}} (status ready)))
+; (INFORM now planner (now ("status ready")))
 ; Ask a service to fetch then tell you when it knows:
-; (REQUEST now fetcher (DO now fetch_file("url")))
-; (IF (B ({{NOW_ISO}} (file_ready "url"))) (INFORM (+ now 1) {{AGENT_NAME}} ({{NOW_ISO}} (file_ready "url"))))
+; (REQUEST now fetcher (DO now fetch_file("someURL")))
+; (IF (B (now ("file ready someURL"))) (INFORM (+ now 1) planner (now ("file ready someURL"))))
 
 === Begin your AGENT-0 actions now ===
 `;

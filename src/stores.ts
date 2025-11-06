@@ -8,8 +8,8 @@ import type {
   InformContent,
   Message,
   Truth,
-  Commitment, 
-RefrainAction,
+  Commitment,
+  RefrainAction,
 } from "./types";
 import { nowSec, actionCancelKey } from "./utils";
 
@@ -19,8 +19,7 @@ export class BeliefStore {
     private oracle: LlmBeliefOracle,
     private agentId: string,
     private sql?: SqlStorage
-  ) {
-  }
+  ) {}
 
   async addGullibleFromInform(msg: Message): Promise<Belief> {
     if (msg.type !== "INFORM") throw new Error("not INFORM");
@@ -40,7 +39,7 @@ export class BeliefStore {
     const current = this.allCurrent();
     for (const existing of current) {
       const verdict = await this.oracle.contradicts(belief, existing);
-      
+
       // Log oracle verdict
       if (this.sql) {
         this.sql.exec(
@@ -48,28 +47,15 @@ export class BeliefStore {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           crypto.randomUUID(),
           this.agentId,
-          'contradicts',
+          "contradicts",
           JSON.stringify({ newBelief: belief, existingBelief: existing }),
           JSON.stringify([belief.id, existing.id]),
           verdict.verdict,
           verdict.explanation ?? null,
           nowSec()
         );
-        
-        // Queue contradiction for triage
-        if (verdict.verdict === "T") {
-          this.sql.exec(
-            `INSERT INTO contradiction_queue (id, agentId, newBeliefId, conflictingBeliefId, status, queuedAt)
-             VALUES (?, ?, ?, ?, 'pending', ?)`,
-            crypto.randomUUID(),
-            this.agentId,
-            belief.id,
-            existing.id,
-            nowSec()
-          );
-        }
       }
-      
+
       if (verdict.verdict === "T") {
         this.markBeliefAsNotCurrent(existing.id);
       }
@@ -102,7 +88,7 @@ export class BeliefStore {
       { text: queryText, aboutTime },
       workingSet
     );
-    
+
     // Log oracle verdict
     if (this.sql) {
       const usedBeliefIds = verdict.usedBeliefIds ?? [];
@@ -111,7 +97,7 @@ export class BeliefStore {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         crypto.randomUUID(),
         this.agentId,
-        'entailedBy',
+        "entailedBy",
         JSON.stringify({ text: queryText, aboutTime }),
         JSON.stringify(usedBeliefIds),
         verdict.verdict,
@@ -119,7 +105,7 @@ export class BeliefStore {
         nowSec()
       );
     }
-    
+
     if (verdict.verdict === "T" || verdict.verdict === "F") {
       return verdict.verdict;
     }
@@ -186,7 +172,10 @@ export class BeliefStore {
 
 export class CommitmentLedger {
   private list: Commitment[] = [];
-  constructor(private sql?: SqlStorage, private scopeAgentId?: string) {}
+  constructor(
+    private sql?: SqlStorage,
+    private scopeAgentId?: string
+  ) {}
 
   all(): Commitment[] {
     if (this.sql) return this.fetchWhere("");
@@ -205,15 +194,15 @@ export class CommitmentLedger {
       return this.fetchWhere(`status = 'pending' AND actionKey = ?`, [hash]);
     return this.list.filter(
       (c) =>
-        this.matchesScope(c) &&
-        c.actionKey === hash &&
-        c.status === "pending"
+        this.matchesScope(c) && c.actionKey === hash && c.status === "pending"
     );
   }
 
   byCancelKey(hash: string): Commitment[] {
     if (this.sql)
-      return this.fetchWhere(`status = 'pending' AND actionCancelKey = ?`, [hash]);
+      return this.fetchWhere(`status = 'pending' AND actionCancelKey = ?`, [
+        hash,
+      ]);
     return this.list.filter(
       (c) =>
         this.matchesScope(c) &&
@@ -226,17 +215,41 @@ export class CommitmentLedger {
     if (this.scopeAgentId) {
       c.toAgentId = this.scopeAgentId;
     }
+    console.log(
+      `[CommitmentLedger] Adding commitment for agent ${c.toAgentId}:`,
+      {
+        id: c.id,
+        action: c.payload,
+        actionKey: c.actionKey,
+        dueAt: c.dueAt,
+        conversationId: c.conversationId,
+      }
+    );
     const isRefrain = c.payload.kind === "REFRAIN";
-    
+    // Check for duplicate commitments: same actionKey and dueAt
+    // This prevents the same action from being scheduled multiple times at the same time
+    if (!isRefrain) {
+      const existingSame = this.byKey(c.actionKey).filter(
+        (existing) =>
+          existing.dueAt === c.dueAt && existing.status === "pending"
+      );
+      if (existingSame.length > 0) {
+        console.log(
+          `[CommitmentLedger] Skipping duplicate commitment with actionKey ${c.actionKey} and dueAt ${c.dueAt}`
+        );
+        return; // Skip adding duplicate
+      }
+    }
+
     // For REFRAIN, check conflicts using the inner action's cancel key
     // For normal actions, check if any REFRAIN exists for this action
     let checkKey = c.actionCancelKey;
-    if (isRefrain && (c.payload as RefrainAction) .action) {
+    if (isRefrain && (c.payload as RefrainAction).action) {
       checkKey = actionCancelKey((c.payload as RefrainAction).action);
     }
-    
+
     const conflicts = this.byCancelKey(checkKey).filter((x) => x.id !== c.id);
-    
+
     // For normal action commitments, also check against REFRAINs with matching inner actions
     if (!isRefrain) {
       const refrainConflicts = this.pending().filter((x) => {
@@ -250,7 +263,7 @@ export class CommitmentLedger {
         throw new Error("conflict: action vs existing REFRAIN");
       }
     }
-    
+
     if (isRefrain && conflicts.some((x) => x.payload.kind !== "REFRAIN")) {
       throw new Error("conflict: REFRAIN vs existing action");
     }
@@ -348,9 +361,7 @@ export class CommitmentLedger {
         ...[status, now, ...params]
       );
     } else {
-      const c = this.list.find(
-        (x) => this.matchesScope(x) && x.id === id
-      );
+      const c = this.list.find((x) => this.matchesScope(x) && x.id === id);
       if (c) {
         c.status = status;
         c.updatedAt = now;
@@ -362,10 +373,7 @@ export class CommitmentLedger {
     if (this.sql)
       return this.fetchWhere(`status = 'pending' AND dueAt <= ?`, [now]);
     return this.list.filter(
-      (c) =>
-        this.matchesScope(c) &&
-        c.status === "pending" &&
-        c.dueAt <= now
+      (c) => this.matchesScope(c) && c.status === "pending" && c.dueAt <= now
     );
   }
 
@@ -374,10 +382,9 @@ export class CommitmentLedger {
       const [clause, params] = this.applyScope(`status = 'pending'`);
       const whereSql = clause.trim().length ? `WHERE ${clause}` : "";
       const row = this.sql
-        .exec<{ d: number }>(
-          `SELECT MIN(dueAt) AS d FROM commitments ${whereSql}`,
-          ...params
-        )
+        .exec<{
+          d: number;
+        }>(`SELECT MIN(dueAt) AS d FROM commitments ${whereSql}`, ...params)
         .one();
       return row?.d;
     }
@@ -393,12 +400,10 @@ export class CommitmentLedger {
     const [clause, params] = this.applyScope(where, args);
     const whereSql = clause.trim().length ? `WHERE ${clause}` : "";
     return this.rowsToCommitments(
-      this.sql!
-        .exec(
-          `SELECT * FROM commitments ${whereSql} ORDER BY dueAt ASC`,
-          ...params
-        )
-        .toArray()
+      this.sql!.exec(
+        `SELECT * FROM commitments ${whereSql} ORDER BY dueAt ASC`,
+        ...params
+      ).toArray()
     );
   }
 

@@ -154,7 +154,7 @@ export class Agent {
           return {
             kind: "INFORM",
             to: String(to),
-            factText: textParts.map(String).join(" "),
+            factText: textParts.map(x => this.flattenSExprText(x)).join(" "),
             t: this.resolveTimeExpr(t, now)
           };
         }
@@ -297,6 +297,7 @@ export class Agent {
     let rawOutput: string;
     try {
       rawOutput = await llmCaller(prompt);
+      console.log(rawOutput);
     } catch (err) {
       console.warn(`LLM sampling failed for ${this.id}:`, err);
       return;
@@ -410,8 +411,9 @@ export class Agent {
       case "B":
         return await this.beliefs.B(m.queryText, m.aboutTime);
       case "CMT": {
-        const hash = actionKey(m.action);
-        const exists = this.commitments.byKey(hash).length > 0;
+        // Use cancel-key so equality ignores :t, preventing duplicate schedules
+        const hash = actionCancelKey(m.action);
+        const exists = this.commitments.byCancelKey(hash).length > 0;
         return exists ? "T" : "F";
       }
       case "AND": {
@@ -478,6 +480,12 @@ export class Agent {
       case "DO": {
         const cap = this.caps.get(a.name);
         if (!cap) throw new Error(`unknown capability: ${a.name}`);
+        console.log(`[Agent.execAction] Agent ${this.id} executing capability:`, {
+          capability: a.name,
+          args: a.args,
+          commitmentId: c.id,
+          conversationId
+        });
         if (cap.precond) {
           const v = await this.evalMental(cap.precond);
           try {
@@ -499,7 +507,9 @@ export class Agent {
         // Temporarily set conversationId for legacy capabilities
         this.currentConversationId = conversationId;
         try {
+          console.log(`[Agent.execAction] Calling capability exec for ${a.name}`);
           await cap.exec(this, a.args);
+          console.log(`[Agent.execAction] Capability exec completed for ${a.name}`);
         } finally {
           this.currentConversationId = undefined;
         }
