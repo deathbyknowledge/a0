@@ -52,8 +52,8 @@ type AgentProfile = {
   id: string;
   timegrainMs: number;
   llmSamplingEnabled: boolean;
-  allowedCaps: Set<string>;
-  capPreconds: Map<string, MentalCondition | undefined>;
+  allowedCaps: string[];
+  capPreconds: Record<string, MentalCondition | undefined>;
   programSource: string | null;
 };
 
@@ -63,12 +63,12 @@ type AgentInfo = {
 };
 
 export class AgentDO extends DurableObject<RuntimeEnv> {
-  private info: AgentInfo;
+  private readonly info: AgentInfo;
   private sql: SqlStorage;
   private oracle: LlmBeliefOracle;
   private globalCaps: CapabilityRegistry;
   private llmSampler?: (prompt: string) => Promise<string>;
-  private profile!: AgentProfile;
+  private readonly profile: AgentProfile;
   private beliefs!: BeliefStore;
   private commitments!: CommitmentLedger;
   private agent!: Agent;
@@ -78,6 +78,16 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
     super(ctx, env);
     try {
       this.sql = ctx.storage.sql;
+
+      // Initialize PersistedObjects (lazy-loaded, so safe to do in constructor)
+      this.info = PersistedObject(this.ctx.storage.kv, { prefix: "internal_" });
+      this.profile = PersistedObject<AgentProfile>(this.ctx.storage.kv, { prefix: "profile_" });
+      
+      // Set nested PersistedObject for capPreconds
+      this.profile.capPreconds = PersistedObject<Record<string, MentalCondition | undefined>>(
+        this.ctx.storage.kv,
+        { prefix: "capPreconds_" }
+      );
 
       // Minimal schema (no messages table here)
       this.sql.exec(`
@@ -103,17 +113,6 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
         queryJson TEXT NOT NULL, beliefIdsJson TEXT, verdict TEXT NOT NULL, explanation TEXT, timestamp INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_oracle_logs_agent ON oracle_logs(agentId, timestamp DESC);
-
-      CREATE TABLE IF NOT EXISTS capability_checks (
-        id TEXT PRIMARY KEY, agentId TEXT NOT NULL, capabilityName TEXT NOT NULL, timestamp INTEGER NOT NULL, result TEXT NOT NULL, oracleLogId TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS agent_profile (
-        id TEXT PRIMARY KEY, timegrain_ms INTEGER NOT NULL, llm_sampling INTEGER NOT NULL, program_source TEXT
-      );
-      CREATE TABLE IF NOT EXISTS agent_capabilities (
-        capability_name TEXT PRIMARY KEY, precond_json TEXT
-      );
     `);
 
       // Oracle defaults (can be overwritten in initializeFromConfig())
@@ -131,8 +130,18 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
 
       // Agency stub for bus
       this.bus = new BusProxy(this.env.AGENCY.getByName("default"), this.sql);
-
-      this.info = PersistedObject(this.ctx.storage.kv, { prefix: "internal_" });
+      
+      // If agentId exists (existing agent), initialize runtime components
+      const id = this.info.agentId;
+      if (id) {
+        this.agent.llmSamplingEnabled = this.profile.llmSamplingEnabled;
+        const caps = new ScopedCapabilityRegistry(this.globalCaps, this.profile);
+        this.agent = new Agent(id, this.bus, this.beliefs, this.commitments, caps);
+        this.beliefs = new BeliefStore(this.oracle, id, this.sql);
+        this.commitments = new CommitmentLedger(this.sql, id);
+        
+        this.loadPersistedProgram();
+      }
     } catch (err) {
       console.error(`[AgentDO.constructor] Error initializing AgentDO:`, err);
       throw err;
@@ -212,67 +221,18 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
     }
   }
 
-  private ensureProfile(id: string) {
+  private loadPersistedProgram() {
+    if (!this.profile.programSource || !this.info.agentId) return;
+    
     try {
-      let r = this.sql
-        .exec(`SELECT * FROM agent_profile WHERE id = ?`, id)
-        .toArray()[0] as any;
-      if (!r) {
-        this.sql.exec(
-          `INSERT INTO agent_profile(id, timegrain_ms, llm_sampling, program_source) VALUES (?, 500, 0, NULL)`,
-          id
-        );
-        r = this.sql
-          .exec(`SELECT * FROM agent_profile WHERE id = ?`, id)
-          .toArray()[0] as any;
-      }
-      const capsRows = this.sql
-        .exec(`SELECT capability_name, precond_json FROM agent_capabilities`)
-        .toArray() as any[];
-      this.profile = {
-        id,
-        timegrainMs: Number(r.timegrain_ms ?? 500),
-        llmSamplingEnabled: (r.llm_sampling ?? 0) === 1,
-        programSource: r.program_source ?? null,
-        allowedCaps: new Set<string>(capsRows.map((x) => x.capability_name)),
-        capPreconds: new Map<string, MentalCondition | undefined>(
-          capsRows.map((x) => [
-            x.capability_name,
-            x.precond_json ? JSON.parse(x.precond_json) : undefined,
-          ])
-        ),
-      };
-      const caps = new ScopedCapabilityRegistry(this.globalCaps, this.profile);
-      this.beliefs = new BeliefStore(this.oracle, id, this.sql);
-      this.commitments = new CommitmentLedger(this.sql, id);
-      this.agent = new Agent(
-        id,
-        this.bus,
-        this.beliefs,
-        this.commitments,
-        caps
-      );
-      this.agent.llmSamplingEnabled = this.profile.llmSamplingEnabled;
-      
-      // If there's a persisted program, load it
-      if (this.profile.programSource) {
-        try {
-          const pc = new ProgramCompiler(id);
-          const spec = pc.compile(this.profile.programSource);
-          this.agent.program = { engine: new DslEngine(spec.rules) };
-        } catch (err) {
-          console.error(
-            `[AgentDO.ensureProfile] Error loading persisted program for agent ${id}:`,
-            err
-          );
-        }
-      }
+      const pc = new ProgramCompiler(this.info.agentId);
+      const spec = pc.compile(this.profile.programSource);
+      this.agent.program = { engine: new DslEngine(spec.rules) };
     } catch (err) {
       console.error(
-        `[AgentDO.ensureProfile] Error ensuring profile for agent ${id}:`,
+        `[AgentDO.loadPersistedProgram] Error loading program for agent ${this.info.agentId}:`,
         err
       );
-      throw err;
     }
   }
 
@@ -307,53 +267,52 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
           walk(eff.action);
         }
 
-      this.profile.allowedCaps = new Set(needed);
-      this.profile.capPreconds = new Map();
-      for (const d of spec.capabilityDefs)
-        if (d.precond) this.profile.capPreconds.set(d.name, d.precond);
+      // Mutation-safe: reassign to trigger PersistedObject persistence
+      this.profile.allowedCaps = Array.from(needed);
+      
+      // Recreate capPreconds as a fresh nested PersistedObject
+      const newCapPreconds = PersistedObject<Record<string, MentalCondition | undefined>>(
+        this.ctx.storage.kv,
+        { prefix: "capPreconds_" }
+      );
+      
+      // Clear old keys if any exist
+      for (const key of Object.keys(newCapPreconds)) {
+        delete newCapPreconds[key];
+      }
+      
+      // Set new preconditions
+      for (const d of spec.capabilityDefs) {
+        if (d.precond) newCapPreconds[d.name] = d.precond;
+      }
+      
+      // Assign the new PersistedObject
+      this.profile.capPreconds = newCapPreconds;
 
-      // Persist profile + caps
-      if (persist) {
-        if (spec.initialBeliefs?.length) {
-          const now = nowSec();
-          for (const beliefText of spec.initialBeliefs) {
-            const exists = this.sql
-              .exec(
-                `SELECT 1 FROM beliefs WHERE agentId = ? AND current = 1 AND text = ? LIMIT 1`,
-                this.profile.id,
-                beliefText
-              )
-              .toArray()[0];
-            if (!exists) {
-              this.sql.exec(
-                `INSERT INTO beliefs (id, agentId, text, assertedAt, current, source)
-         VALUES (?, ?, ?, ?, 1, 'initial')`,
-                crypto.randomUUID(),
-                this.profile.id,
-                beliefText,
-                now
-              );
-            }
+      // Handle initial beliefs if needed
+      if (persist && spec.initialBeliefs?.length) {
+        const now = nowSec();
+        for (const beliefText of spec.initialBeliefs) {
+          const exists = this.sql
+            .exec(
+              `SELECT 1 FROM beliefs WHERE agentId = ? AND current = 1 AND text = ? LIMIT 1`,
+              this.profile.id,
+              beliefText
+            )
+            .toArray()[0];
+          if (!exists) {
+            this.sql.exec(
+              `INSERT INTO beliefs (id, agentId, text, assertedAt, current, source)
+       VALUES (?, ?, ?, ?, 1, 'initial')`,
+              crypto.randomUUID(),
+              this.profile.id,
+              beliefText,
+              now
+            );
           }
         }
-
-        this.sql.exec(
-          `INSERT OR REPLACE INTO agent_profile(id, timegrain_ms, llm_sampling, program_source) VALUES (?,?,?,?)`,
-          this.profile.id,
-          this.profile.timegrainMs,
-          this.profile.llmSamplingEnabled ? 1 : 0,
-          this.profile.programSource ?? null
-        );
-        this.sql.exec(`DELETE FROM agent_capabilities`);
-        for (const name of this.profile.allowedCaps) {
-          const pre = this.profile.capPreconds.get(name);
-          this.sql.exec(
-            `INSERT INTO agent_capabilities(capability_name, precond_json) VALUES (?, ?)`,
-            name,
-            pre ? JSON.stringify(pre) : null
-          );
-        }
       }
+      // Note: Profile persistence is automatic via PersistedObject
 
       // Update engine
       this.agent.program = { engine: new DslEngine(spec.rules) };
@@ -485,9 +444,10 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
 
   async alarm() {
     try {
-      // Ensure agent is initialized before ticking
-      if (!this.agent && this.info.agentId) {
-        this.ensureProfile(this.info.agentId);
+      // Agent should be initialized in constructor or /internal/init
+      if (!this.agent) {
+        console.error(`[AgentDO.alarm] Agent not initialized for ${this.info.agentId}`);
+        return;
       }
       await this.tick();
     } catch (err) {
@@ -506,13 +466,38 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
     if (url.pathname === "/internal/init" && req.method === "POST") {
       try {
         const { id, programSource } = await req.json<any>();
+        
+        // Set agent ID (will persist via PersistedObject)
         this.info.agentId = id;
-        this.ensureProfile(id);
+        
+        // Initialize profile defaults if new agent
+        if (!this.profile.id) {
+          this.profile.id = id;
+          this.profile.timegrainMs = 500;
+          this.profile.llmSamplingEnabled = false;
+          this.profile.programSource = null;
+          this.profile.allowedCaps = [];
+        }
+        
+        // Initialize runtime components if not already done in constructor
+        if (!this.agent) {
+          const caps = new ScopedCapabilityRegistry(this.globalCaps, this.profile);
+          this.beliefs = new BeliefStore(this.oracle, id, this.sql);
+          this.commitments = new CommitmentLedger(this.sql, id);
+          this.agent = new Agent(id, this.bus, this.beliefs, this.commitments, caps);
+          this.agent.llmSamplingEnabled = this.profile.llmSamplingEnabled;
+        }
+        
+        // Apply program if provided (mandatory for new agents)
         if (programSource) {
           const pc = new ProgramCompiler(id);
           const spec = pc.compile(String(programSource));
           this.applyProgramSpec(spec, true, String(programSource));
+        } else {
+          // Try loading persisted program
+          this.loadPersistedProgram();
         }
+        
         await this.scheduleNextAlarm();
         return Response.json({ ok: true });
       } catch (err) {
@@ -526,9 +511,10 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
 
     const agentId = this.info.agentId;
     console.log(`[AgentDO.fetch] Agent ID: ${agentId}`);
-    // Only ensure profile if agent not already initialized
+    
+    // Agent should be initialized in constructor (existing) or /internal/init (new)
     if (!this.agent) {
-      this.ensureProfile(this.info.agentId);
+      return new Response("Agent not initialized - call /internal/init first", { status: 500 });
     }
     if (url.pathname === "/internal/wake" && req.method === "POST") {
       try {
@@ -692,8 +678,8 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
     }
     if (url.pathname === "/capabilities" && req.method === "GET") {
       try {
-        const capabilities = [...this.profile.allowedCaps].map((name) => {
-          const precond = this.profile.capPreconds.get(name);
+        const capabilities = this.profile.allowedCaps.map((name) => {
+          const precond = this.profile.capPreconds[name];
           return { name, precond };
         });
         return Response.json({ capabilities });

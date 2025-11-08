@@ -5,8 +5,8 @@ import { CapabilityRegistry } from ".";
 interface AgentProfile {
   timegrainMs: number;
   llmSamplingEnabled: boolean;
-  allowedCaps: Set<string>;
-  capPreconds: Map<string, MentalCondition | undefined>;
+  allowedCaps: string[];
+  capPreconds: Record<string, MentalCondition | undefined>;
   programSource: string | null;
 }
 
@@ -17,24 +17,31 @@ export class ScopedCapabilityRegistry {
   ) {}
 
   get(name: string) {
-    if (!this.profile.allowedCaps.has(name)) return undefined;
+    if (!this.profile.allowedCaps.includes(name)) return undefined;
     const cap = this.global.get(name);
     if (!cap) return undefined;
-    const precond = this.profile.capPreconds.get(name);
+    const precond = this.profile.capPreconds[name];
     if (precond !== undefined) return { ...cap, precond };
     return cap;
   }
 
   allow(name: string) {
-    this.profile.allowedCaps.add(name);
+    // Mutation-safe: reassign to trigger PersistedObject persistence
+    if (!this.profile.allowedCaps.includes(name)) {
+      this.profile.allowedCaps = [...this.profile.allowedCaps, name];
+    }
   }
 
   setPrecond(name: string, cond?: MentalCondition) {
-    if (cond) this.profile.capPreconds.set(name, cond);
-    else this.profile.capPreconds.delete(name);
+    // Direct mutation works since capPreconds is a nested PersistedObject
+    if (cond) {
+      this.profile.capPreconds[name] = cond;
+    } else {
+      delete this.profile.capPreconds[name];
+    }
   }
 
   allowed(): string[] {
-    return [...this.profile.allowedCaps];
+    return this.profile.allowedCaps;
   }
 }

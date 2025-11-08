@@ -1,27 +1,56 @@
 type Options = {
   /** Prefix all keys */
   prefix?: string;
+  /** Warn on mutations (default: true) */
+  warnOnMutation?: boolean;
 };
  
 const INTERNAL = Symbol("kv-state:internal");
+const PERSISTED_REF = "__persistedRef__";
  
-// DurableObject was taken
 export function PersistedObject<T extends Record<string, unknown>>(
   kv: SyncKvStorage,
   opts: Options = {}
 ): T {
   const prefix = opts.prefix ?? "";
+  const warnOnMutation = opts.warnOnMutation ?? true;
   const cache = new Map<string, unknown>();
- 
+
   const keyOf = (prop: string) => prefix + prop;
- 
+
   const helpers: Record<typeof INTERNAL, unknown> = {
     [INTERNAL]: { kv, cache, prefix, opts }
   };
- 
+
+  // Wrap arrays/objects with mutation detection proxy
+  function wrapWithMutationWarning(value: any, propName: string): any {
+    if (!warnOnMutation) return value;
+    if (value === null || value === undefined) return value;
+    if (typeof value !== 'object') return value;
+    if (INTERNAL in value) return value; // Already a PersistedObject
+    if (value[PERSISTED_REF]) return value; // Already marked as ref
+
+    return new Proxy(value, {
+      set(target, prop, val) {
+        console.warn(
+          `⚠️ PersistedObject: Mutation detected on ${propName}.${String(prop)}. ` +
+          `This will NOT persist. Use reassignment: obj.${propName} = { ...obj.${propName}, ${String(prop)}: value }`
+        );
+        return Reflect.set(target, prop, val);
+      },
+      deleteProperty(target, prop) {
+        console.warn(
+          `⚠️ PersistedObject: Delete detected on ${propName}.${String(prop)}. ` +
+          `This will NOT persist. Use reassignment to remove properties.`
+        );
+        return Reflect.deleteProperty(target, prop);
+      }
+    });
+  }
+
   // The proxy target hosts helpers. All other props are KV-backed keys.
   const target: any = helpers;
- 
+
   const handler: ProxyHandler<any> = {
     get(_t, prop, _r) {
       if (typeof prop !== "string") {
@@ -29,33 +58,51 @@ export function PersistedObject<T extends Record<string, unknown>>(
         return Reflect.get(target, prop);
       }
       if (prop in target) return target[prop];
- 
+
       const k = keyOf(prop);
       if (cache.has(k)) return cache.get(k);
- 
+
       const v = kv.get(k);
-      cache.set(k, v);
-      return v;
+      
+      // Handle nested PersistedObject references
+      if (v && typeof v === 'object' && PERSISTED_REF in v) {
+        const nested = PersistedObject(kv, { prefix: (v as any)[PERSISTED_REF], warnOnMutation });
+        cache.set(k, nested);
+        return nested;
+      }
+      
+      // Wrap arrays/objects with mutation detection
+      const wrapped = wrapWithMutationWarning(v, prop);
+      cache.set(k, wrapped);
+      return wrapped;
     },
- 
+
     set(_t, prop, value) {
       if (typeof prop !== "string") return false;
       if (prop in target) {
         throw new Error(`Cannot assign to helper property "${prop}"`);
       }
       const k = keyOf(prop);
- 
+
       if (value === undefined) {
         // Treat setting to undefined as a delete, which is usually what you want.
         kv.delete(k);
         cache.delete(k);
       } else {
-        kv.put(k, value);
-        cache.set(k, value);
+        // Check if value is a nested PersistedObject
+        if (value && typeof value === 'object' && INTERNAL in value) {
+          const nestedMeta = (value as any)[INTERNAL];
+          // Store a reference instead of duplicating data
+          kv.put(k, { [PERSISTED_REF]: nestedMeta.prefix });
+          cache.set(k, value);
+        } else {
+          kv.put(k, value);
+          cache.set(k, wrapWithMutationWarning(value, prop));
+        }
       }
       return true;
     },
- 
+
     deleteProperty(_t, prop) {
       if (typeof prop !== "string") return false;
       if (prop in target) return false;
@@ -71,7 +118,11 @@ export function PersistedObject<T extends Record<string, unknown>>(
         const fromKv = Array.isArray(listed) ? listed : Array.from(listed);
         return Array.from(
           new Set([
-            ...fromKv.map((k) => k.slice(prefix.length)),
+            // kv.list() returns [key, value] tuples, so extract just the key
+            ...fromKv.map((entry) => {
+              const key = Array.isArray(entry) ? entry[0] : entry;
+              return typeof key === 'string' ? key.slice(prefix.length) : key;
+            }),
             ...Array.from(cache.keys())
               .filter((k) => k.startsWith(prefix))
               .map((k) => k.slice(prefix.length))
