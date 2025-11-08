@@ -1,3 +1,6 @@
+import type { AgencyDO } from "./agency";
+import type { AgentDO } from "./agent_do";
+
 export type MessageType = "INFORM" | "REQUEST" | "UNREQUEST";
 export type Truth = "T" | "F" | "U";
 
@@ -112,4 +115,9 @@ export interface Commitment {
   updatedAt: number;
   causeMsgId?: number;
   conversationId?: string;
+}
+
+export type RuntimeEnv = Env & {
+  AGENCY: DurableObjectNamespace<AgencyDO>;
+  AGENTS: DurableObjectNamespace<AgentDO>;
 }

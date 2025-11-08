@@ -1,12 +1,31 @@
 import { describe, it, expect } from "vitest";
 import { SELF } from "cloudflare:test";
 
+// Helper to wait for agent processing
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 describe("runtime integration (workers pool)", () => {
   it(
     "handles POST /api/messages with proper tick/alarm flow",
     async () => {
+      const agentId = "tick-test-agent";
       const conversationId = "conv-e2e-tick-test";
-      const workspace = "test-tick-workspace";
+      
+      // Create dedicated agent for this test
+      const program = `
+        (timegrain := 500)
+        (capabilities := (respond TRUE))
+        (commit (?who INFORM ?text) TRUE
+          (myself (DO now respond :to ?who :text ?text)))
+      `;
+      
+      await SELF.fetch("http://e2e.local/api/agents", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: agentId, programSource: program }),
+      });
+      
+      await wait(1000);
 
       // Step 1: Send user message
       const postRes = await SELF.fetch("http://e2e.local/api/messages", {
@@ -14,7 +33,7 @@ describe("runtime integration (workers pool)", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           src: "user",
-          dst: "assistant",
+          dst: agentId,
           type: "INFORM",
           conversationId,
           content: { kind: "INFORM", factText: "hello" },
@@ -26,6 +45,10 @@ describe("runtime integration (workers pool)", () => {
       }
       const postJson = await postRes.json<any>();
       expect(postJson.ok).toBe(true);
+      expect(postJson.messageId).toBeGreaterThan(0);
+
+      // Wait for agent to process (alarm scheduled)
+      await wait(1500);
 
       // Step 2: Verify messages were created (user INFORM + assistant INFORM)
       const getRes = await SELF.fetch(
@@ -44,13 +67,13 @@ describe("runtime integration (workers pool)", () => {
       // First message is from user
       expect(messages[0].type).toBe("INFORM");
       expect(messages[0].src).toBe("user");
-      expect(messages[0].dst).toBe("assistant");
+      expect(messages[0].dst).toBe(agentId);
       expect(messages[0].content?.factText).toBe("hello");
 
-      // Last message is from assistant (reply via commitment execution)
+      // Last message is from agent (reply via commitment execution)
       const last = messages[messages.length - 1];
       expect(last.type).toBe("INFORM");
-      expect(last.src).toBe("assistant");
+      expect(last.src).toBe(agentId);
       expect(typeof last.content?.factText).toBe("string");
       expect(last.content?.factText.length).toBeGreaterThan(0);
     },
@@ -61,8 +84,23 @@ describe("runtime integration (workers pool)", () => {
     "verifies commitments are created and executed via tick",
     async () => {
       const conversationId = "conv-e2e-commit-test";
-      const workspace = "test-commit-workspace";
-      const agentId = "assistant";
+      const agentId = "commit-test-agent";
+      
+      // Create dedicated agent for this test
+      const program = `
+        (timegrain := 500)
+        (capabilities := (respond TRUE))
+        (commit (?who INFORM ?text) TRUE
+          (myself (DO now respond :to ?who :text ?text)))
+      `;
+      
+      await SELF.fetch("http://e2e.local/api/agents", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: agentId, programSource: program }),
+      });
+      
+      await wait(1000);
 
       // Step 1: Send user message (creates commitment)
       const postRes = await SELF.fetch("http://e2e.local/api/messages", {
@@ -78,9 +116,12 @@ describe("runtime integration (workers pool)", () => {
       });
       expect(postRes.ok).toBe(true);
 
+      // Wait for agent to process
+      await wait(1500);
+
       // Step 2: Check agent commitments - should have executed commitments
       const commitRes = await SELF.fetch(
-        `http://e2e.local/api/agents/${agentId}/commitments?workspace=${encodeURIComponent(workspace)}`
+        `http://e2e.local/api/agents/${agentId}/commitments`
       );
       if (!commitRes.ok) {
         const text = await commitRes.text();
@@ -98,7 +139,7 @@ describe("runtime integration (workers pool)", () => {
       );
       expect(doCommitment).toBeDefined();
 
-      // Should be executed (tick already ran in POST /api/messages)
+      // Should be executed (tick already ran)
       expect(doCommitment.status).toBe("executed");
     },
     { timeout: 10000 }
@@ -106,24 +147,30 @@ describe("runtime integration (workers pool)", () => {
 
   it("allows installing programs per agent and routing chats to them", async () => {
     const agentId = "helper";
-    const workspaceId = "test-workspace";
     const conversationId = "conv-e2e-helper";
     const program = `
+      (timegrain := 500)
+      (capabilities := (echo TRUE))
       (commit (?who INFORM ?text)
         TRUE
         (helper (DO now echo :to ?who :text "hardcoded text!")))
     `;
-    const progRes = await SELF.fetch("http://e2e.local/api/program", {
+    
+    // Create agent with program
+    const createRes = await SELF.fetch("http://e2e.local/api/agents", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ agentId, text: program, workspace: workspaceId }),
+      body: JSON.stringify({ id: agentId, programSource: program }),
     });
-    if (!progRes.ok) {
-      const text = await progRes.text();
-      throw new Error(`POST /api/program failed: ${progRes.status} ${text}`);
+    if (!createRes.ok) {
+      const text = await createRes.text();
+      throw new Error(`POST /api/agents failed: ${createRes.status} ${text}`);
     }
-    const progJson = await progRes.json<any>();
-    expect(progJson.ok).toBe(true);
+    const createJson = await createRes.json<any>();
+    expect(createJson.ok).toBe(true);
+
+    // Wait for agent initialization
+    await wait(500);
 
     const chatRes = await SELF.fetch("http://e2e.local/api/messages", {
       method: "POST",
@@ -145,6 +192,9 @@ describe("runtime integration (workers pool)", () => {
     const chatJson = await chatRes.json<any>();
     expect(chatJson.ok).toBe(true);
 
+    // Wait for agent to process
+    await wait(1500);
+
     const messagesRes = await SELF.fetch(
       `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}`
     );
@@ -159,9 +209,7 @@ describe("runtime integration (workers pool)", () => {
     expect(last.src).toBe(agentId);
     expect(last.content?.factText).toBe("hardcoded text!");
 
-    const agentsRes = await SELF.fetch(
-      `http://e2e.local/api/agents?workspace=${encodeURIComponent(workspaceId)}`
-    );
+    const agentsRes = await SELF.fetch("http://e2e.local/api/agents");
     if (!agentsRes.ok) {
       const text = await agentsRes.text();
       throw new Error(`GET /api/agents failed: ${agentsRes.status} ${text}`);
@@ -172,9 +220,8 @@ describe("runtime integration (workers pool)", () => {
 
   it("creates new agent via POST /api/agents", async () => {
     const agentId = "newagent";
-    const workspaceId = "test-create-agent";
     const program = `
-      (timegrain := 1000)
+      (timegrain := 500)
       (capabilities := (echo TRUE))
       (commit (?who INFORM ?text) TRUE (newagent (DO now echo :to ?who :text "hello from new agent")))
     `;
@@ -186,7 +233,6 @@ describe("runtime integration (workers pool)", () => {
       body: JSON.stringify({
         id: agentId,
         programSource: program,
-        workspace: workspaceId,
       }),
     });
 
@@ -199,15 +245,18 @@ describe("runtime integration (workers pool)", () => {
     expect(createJson.ok).toBe(true);
     expect(createJson.agentId).toBe(agentId);
 
+    // Wait for agent initialization to complete before interacting
+    await wait(2000);
+
     // Verify agent exists
     const getRes = await SELF.fetch(
-      `http://e2e.local/api/agents/${agentId}?workspace=${encodeURIComponent(workspaceId)}`
+      `http://e2e.local/api/agents/${agentId}`
     );
     expect(getRes.ok).toBe(true);
 
     const agent = await getRes.json<any>();
     expect(agent.id).toBe(agentId);
-    expect(agent.timegrainMs).toBe(1000);
+    expect(agent.timegrainMs).toBe(500);
     expect(agent.programSource).toContain("newagent");
 
     // Send message to verify it works
@@ -225,9 +274,12 @@ describe("runtime integration (workers pool)", () => {
     });
     expect(chatRes.ok).toBe(true);
 
+    // Wait for agent to process
+    await wait(2500);
+
     // Verify response
     const messagesRes = await SELF.fetch(
-      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspaceId)}`
+      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}`
     );
     const messagesData = await messagesRes.json<any>();
     const messages = messagesData.messages as any[];
@@ -238,10 +290,10 @@ describe("runtime integration (workers pool)", () => {
 
   it("updates agent program via PUT /api/agents/:id", async () => {
     const agentId = "updatetest";
-    const workspaceId = "test-update-agent";
 
     // Create agent first
     const program1 = `
+      (timegrain := 500)
       (capabilities := (echo TRUE))
       (commit (?who INFORM ?text) TRUE (updatetest (DO now echo :to ?who :text "version 1")))
     `;
@@ -252,31 +304,34 @@ describe("runtime integration (workers pool)", () => {
       body: JSON.stringify({
         id: agentId,
         programSource: program1,
-        workspace: workspaceId,
       }),
     });
 
+    // Wait for initialization
+    await wait(500);
+
     // Update program
     const program2 = `
+      (timegrain := 500)
       (capabilities := (echo TRUE))
       (commit (?who INFORM ?text) TRUE (updatetest (DO now echo :to ?who :text "version 2")))
     `;
 
     const updateRes = await SELF.fetch(
-      `http://e2e.local/api/agents/${agentId}?workspace=${encodeURIComponent(workspaceId)}`,
+      `http://e2e.local/api/agents/${agentId}`,
       {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          programSource: program2,
-          workspace: workspaceId,
-        }),
+        body: JSON.stringify({ text: program2 }),
       }
     );
 
     expect(updateRes.ok).toBe(true);
     const updateJson = await updateRes.json<any>();
     expect(updateJson.ok).toBe(true);
+
+    // Wait for program update to take effect
+    await wait(500);
 
     // Verify updated program works
     const conversationId = "conv-update-test";
@@ -292,8 +347,11 @@ describe("runtime integration (workers pool)", () => {
       }),
     });
 
+    // Wait for processing
+    await wait(1500);
+
     const messagesRes = await SELF.fetch(
-      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspaceId)}`
+      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}`
     );
     const messagesData = await messagesRes.json<any>();
     const messages = messagesData.messages as any[];
@@ -303,7 +361,6 @@ describe("runtime integration (workers pool)", () => {
   });
 
   it("llm-sampling flag in agent program", async () => {
-    const workspaceId = "test-llm-sampling-workspace";
     const agentId = "llm-agent";
 
     // Create agent with LLM sampling enabled
@@ -319,15 +376,17 @@ describe("runtime integration (workers pool)", () => {
       body: JSON.stringify({
         id: agentId,
         programSource: program,
-        workspace: workspaceId,
       }),
     });
 
     expect(createRes.ok).toBe(true);
 
+    // Wait for initialization
+    await wait(500);
+
     // Verify agent was created with LLM sampling enabled
     const agentRes = await SELF.fetch(
-      `http://e2e.local/api/agents/${agentId}?workspace=${encodeURIComponent(workspaceId)}`
+      `http://e2e.local/api/agents/${agentId}`
     );
     expect(agentRes.ok).toBe(true);
     const agentData = await agentRes.json<any>();
@@ -336,7 +395,6 @@ describe("runtime integration (workers pool)", () => {
   });
 
   it("time arithmetic in DSL actions", async () => {
-    const workspaceId = "test-time-arithmetic-workspace";
     const agentId = "time-agent";
     const conversationId = "conv-time-test";
 
@@ -354,9 +412,11 @@ describe("runtime integration (workers pool)", () => {
       body: JSON.stringify({
         id: agentId,
         programSource: program,
-        workspace: workspaceId,
       }),
     });
+
+    // Wait for initialization
+    await wait(500);
 
     // Send message
     await SELF.fetch("http://e2e.local/api/messages", {
@@ -371,26 +431,28 @@ describe("runtime integration (workers pool)", () => {
       }),
     });
 
+    // Wait for agent to create commitments
+    await wait(1000);
+
     // Check commitments - should have one with dueAt = now + 1
     const commitRes = await SELF.fetch(
-      `http://e2e.local/api/agents/${agentId}/commitments?workspace=${encodeURIComponent(workspaceId)}`
+      `http://e2e.local/api/agents/${agentId}/commitments`
     );
     const commitData = await commitRes.json<any>();
     const commitments = commitData.commitments as any[];
     
-    // Should have commitment with DO echo
+    // Should have commitment with DO echo (may be pending or executed)
     const doCommit = commitments.find(
       (c: any) => c.payload?.kind === "DO" && c.payload?.name === "echo"
     );
     expect(doCommit).toBeDefined();
-    // dueAt should be roughly now + 1
+    // dueAt should be roughly now + 1 (when it was created)
     const now = Math.floor(Date.now() / 1000);
-    expect(doCommit.dueAt).toBeGreaterThanOrEqual(now - 5); // Allow some slack
+    expect(doCommit.dueAt).toBeGreaterThanOrEqual(now - 10); // Allow slack for processing
     expect(doCommit.dueAt).toBeLessThanOrEqual(now + 10);
   });
 
   it("DSL rules and LLM sampling work together", async () => {
-    const workspaceId = "test-hybrid-workspace";
     const agentId = "hybrid-agent";
     const conversationId = "conv-hybrid-test";
 
@@ -410,9 +472,11 @@ describe("runtime integration (workers pool)", () => {
       body: JSON.stringify({
         id: agentId,
         programSource: program,
-        workspace: workspaceId,
       }),
     });
+
+    // Wait for initialization
+    await wait(500);
 
     // Send message
     await SELF.fetch("http://e2e.local/api/messages", {
@@ -427,9 +491,12 @@ describe("runtime integration (workers pool)", () => {
       }),
     });
 
+    // Wait for processing
+    await wait(1500);
+
     // Verify response
     const messagesRes = await SELF.fetch(
-      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}&workspace=${encodeURIComponent(workspaceId)}`
+      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}`
     );
     const messagesData = await messagesRes.json<any>();
     const messages = messagesData.messages as any[];

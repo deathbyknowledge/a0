@@ -56,7 +56,7 @@ export const notifyUser = async (message: string) => {
   }
 };
 
-const { handler, Runtime } = createRuntime({
+const { handler, Agency, Agent } = createRuntime({
   capabilities: [
     {
       name: "sendUser",
@@ -111,4 +111,4 @@ const { handler, Runtime } = createRuntime({
 });
 
 export default { fetch: handler };
-export { Runtime };
+export { Agency, Agent };

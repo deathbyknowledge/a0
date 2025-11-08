@@ -1,14 +1,25 @@
 // Main library exports for Agent-0 runtime
-import { DurableObject } from "cloudflare:workers";
-import { RuntimeDO } from "./runtime";
 import type { RuntimeConfig } from "./config";
 import type { Agent } from "./agent";
-import type { MentalCondition } from "./types";
+import type { MentalCondition, RuntimeEnv } from "./types";
 
 // Re-export types for library users
-export type { RuntimeConfig, AgentConfig, LLMConfig, OracleConfig } from "./config";
+export type {
+  RuntimeConfig,
+  AgentConfig,
+  LLMConfig,
+  OracleConfig,
+} from "./config";
 export type { Agent } from "./agent";
-export type { Action, Belief, Commitment, Message, MentalCondition } from "./types";
+export type {
+  Action,
+  Belief,
+  Commitment,
+  Message,
+  MentalCondition,
+} from "./types";
+import { AgencyDO } from "./agency";
+import { AgentDO } from "./agent_do";
 
 /* =========================
  * Capabilities Registry
@@ -38,12 +49,12 @@ export class CapabilityRegistry {
 
 /**
  * Create an Agent-0 runtime with the given configuration.
- * Returns Worker exports (default handler + RuntimeDO class) ready for deployment.
- * 
+ * Returns Worker exports (default handler + AgencyDO + AgentDO classes) ready for deployment.
+ *
  * @example
  * ```typescript
  * import { createRuntime } from 'a0';
- * 
+ *
  * export default createRuntime({
  *   capabilities: [
  *     {
@@ -73,31 +84,27 @@ export class CapabilityRegistry {
  * ```
  */
 export function createRuntime(config: RuntimeConfig) {
-  // Validate config
-  if (!config.capabilities || !Array.isArray(config.capabilities)) {
-    throw new Error('RuntimeConfig.capabilities must be an array');
-  }
-  
-  // Create DO class with config baked in via factory pattern
-  class ConfiguredRuntimeDO extends RuntimeDO {
-    constructor(ctx: DurableObjectState, env: Env) {
+  class ConfiguredAgencyDO extends AgencyDO {
+    constructor(ctx: DurableObjectState, env: RuntimeEnv) {
       super(ctx, env);
-      
-      // Always initialize with config
-      // DO constructor is called once per DO instance, so this runs once per instance
       this.initializeFromConfig(config);
     }
   }
-  
-  // Return Worker exports
+  class ConfiguredAgentDO extends AgentDO {
+    constructor(ctx: DurableObjectState, env: RuntimeEnv) {
+      super(ctx, env);
+      // pass configuration down (caps, oracle/llm)
+      this.initializeFromConfig(config);
+    }
+  }
+
   return {
-    handler: async (request: Request, env: Env, ctx: ExecutionContext) => {
-        // Get DO instance - use 'default' as the namespace
-        const id = env.RUNTIME.idFromName('default');
-        const stub = env.RUNTIME.get(id);
-        return stub.fetch(request);
-      
+    handler: async (req: Request, env: RuntimeEnv) => {
+      // all external HTTP goes through Agency
+      const stub = env.AGENCY.getByName("default");
+      return stub.fetch(req);
     },
-    Runtime: ConfiguredRuntimeDO
+    Agency: ConfiguredAgencyDO,
+    Agent: ConfiguredAgentDO,
   };
 }

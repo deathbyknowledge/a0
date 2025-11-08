@@ -10,9 +10,9 @@ import type {
 import { actionKey, actionCancelKey } from "./utils";
 import type { DslEngine} from "./engine";
 import type { BeliefStore, CommitmentLedger } from "./stores";
-import { parseSExpr, ProgramCompiler, evaluateTimeExpr, parseMentalCondition } from "./dsl";
+import { parseSExpr, evaluateTimeExpr, parseMentalCondition } from "./dsl";
 import promptTemplate from "./prompts";
-import type { ScopedCapabilityRegistry } from "./runtime";
+import type { ScopedCapabilityRegistry } from "./runtime-shared";
 
 /**
  * Error thrown when a capability precondition is not met at execution time.
@@ -292,6 +292,7 @@ export class Agent {
     
     // Build prompt
     const prompt = this.buildPrompt({ now, timegrainSec, inbox, agentsDirectory });
+    console.log(prompt);
     
     // Call LLM
     let rawOutput: string;

@@ -1,4 +1,6 @@
 {
+  "name": "agentos",
+  "main": "src/worker.ts",
   "compatibility_date": "2025-03-14",
   "compatibility_flags": ["nodejs_compat"],
   "assets": {
@@ -16,23 +18,24 @@
   "durable_objects": {
     "bindings": [
       {
-        "class_name": "Runtime",
-        "name": "RUNTIME",
-      },
+        "class_name": "Agency",
+        "name": "AGENCY",
+      },{
+        "class_name": "Agent",
+        "name": "AGENTS",
+      }
     ],
   },
+  "migrations": [
+    {
+      "new_sqlite_classes": ["Agency", "Agent"],
+      "tag": "v1",
+    },
+  ],
   "r2_buckets": [
     {
       "binding": "FS",
       "bucket_name": "runtime-bucket",
     },
   ],
-  "main": "src/worker.ts",
-  "migrations": [
-    {
-      "new_sqlite_classes": ["Runtime"],
-      "tag": "v1",
-    },
-  ],
-  "name": "agentos",
 }

@@ -7,7 +7,7 @@
 
 import { createRuntime } from "../src/index";
 
-const { handler, Runtime } = createRuntime({
+const { handler, Agency, Agent } = createRuntime({
   // Echo sampler for tests - returns the prompt as-is
   llmSampler: async (prompt: string) => prompt,
   capabilities: [
@@ -63,4 +63,4 @@ const { handler, Runtime } = createRuntime({
 
 // Export both default handler and RuntimeDO
 export default { fetch: handler } ;
-export { Runtime };
+export { Agency, Agent };
