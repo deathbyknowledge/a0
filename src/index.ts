@@ -100,9 +100,30 @@ export function createRuntime(config: RuntimeConfig) {
 
   return {
     handler: async (req: Request, env: RuntimeEnv) => {
-      // all external HTTP goes through Agency
-      const stub = env.AGENCY.getByName("default");
-      return stub.fetch(req);
+      const url = new URL(req.url);
+      
+      // All requests must be routed via /agency/:agencyName/**
+      const agencyMatch = url.pathname.match(/^\/agency\/([^/]+)(\/.*)?$/);
+      if (agencyMatch) {
+        const agencyName = decodeURIComponent(agencyMatch[1]);
+        const remainingPath = agencyMatch[2] || '/';
+        const stub = env.AGENCY.getByName(agencyName);
+        // Rewrite URL to remove /agency/:agencyName prefix
+        const newUrl = new URL(req.url);
+        newUrl.pathname = remainingPath;
+        // Create new request with modified URL, preserving method, headers, and body
+        return stub.fetch(new Request(newUrl.toString(), {
+          method: req.method,
+          headers: req.headers,
+          body: req.body,
+        }));
+      }
+      
+      // No match - return error
+      return new Response(
+        `Invalid route. All requests must be prefixed with /agency/:agencyName\n\nExample: /agency/default/api/agents`,
+        { status: 404 }
+      );
     },
     Agency: ConfiguredAgencyDO,
     Agent: ConfiguredAgentDO,

@@ -660,9 +660,14 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
-    if (url.pathname === "/commitments" && req.method === "GET") {
+    // Commitments with optional status filter
+    // Supports both /commitments?status=X and /commitments/:status
+    const commitmentsMatch = url.pathname.match(/^\/commitments(?:\/([^/]+))?$/);
+    if (commitmentsMatch && req.method === "GET") {
       try {
-        const status = url.searchParams.get("status");
+        const statusFromPath = commitmentsMatch[1] ? decodeURIComponent(commitmentsMatch[1]) : null;
+        const statusFromQuery = url.searchParams.get("status");
+        const status = statusFromPath || statusFromQuery;
         let xs = this.commitments.all();
         if (status) xs = xs.filter((c) => c.status === status);
         return Response.json({ commitments: xs });

@@ -291,44 +291,59 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
       }
     }
 
-    // ---- Public API (unchanged for the client)
-    if (url.pathname === "/api/messages" && req.method === "POST") {
-      try {
-        const body = await req.json<any>();
-        // validate
-        for (const k of ["src", "dst", "type", "conversationId"]) {
-          if (!body[k]) return new Response(`Missing ${k}`, { status: 400 });
-        }
-        const saved = this.bus.send(body);
-        // broadcast to UI
-        this.broadcast({ type: "message", data: saved });
-        // Agent will process message on next scheduled tick
-        return Response.json({ ok: true, messageId: saved.id });
-      } catch (err) {
-        console.error(`[AgencyDO.fetch] Error in /api/messages POST:`, err);
-        return new Response(`Internal error: ${err}`, { status: 500 });
-      }
-    }
-    if (url.pathname === "/api/messages" && req.method === "GET") {
-      try {
-        const conversation = url.searchParams.get("conversation");
-        const agentFilter = url.searchParams.get("agent");
-        const limitStr = url.searchParams.get("limit");
-        if (!conversation)
-          return new Response("conversation required", { status: 400 });
-        let list = this.bus.listByConversation(conversation);
-        if (agentFilter)
-          list = list.filter(
-            (m) => m.src === agentFilter || m.dst === agentFilter
+    // ---- Public API: Conversations endpoint with path parameters
+    // Match: /api/conversations/:conversationId/messages
+    const conversationMatch = url.pathname.match(
+      /^\/api\/conversations\/([^\/]+)\/messages$/
+    );
+    if (conversationMatch) {
+      const conversationId = decodeURIComponent(conversationMatch[1]);
+
+      if (req.method === "POST") {
+        try {
+          const body = await req.json<any>();
+          // Merge conversationId from path with body
+          const messageData = { ...body, conversationId };
+          // validate
+          for (const k of ["src", "dst", "type"]) {
+            if (!messageData[k])
+              return new Response(`Missing ${k}`, { status: 400 });
+          }
+          const saved = this.bus.send(messageData);
+          // broadcast to UI
+          this.broadcast({ type: "message", data: saved });
+          // Agent will process message on next scheduled tick
+          return Response.json({ ok: true, messageId: saved.id });
+        } catch (err) {
+          console.error(
+            `[AgencyDO.fetch] Error in POST /api/conversations/${conversationId}/messages:`,
+            err
           );
-        if (limitStr) {
-          const n = parseInt(limitStr, 10);
-          if (n > 0) list = list.slice(-n);
+          return new Response(`Internal error: ${err}`, { status: 500 });
         }
-        return Response.json({ messages: list });
-      } catch (err) {
-        console.error(`[AgencyDO.fetch] Error in /api/messages GET:`, err);
-        return new Response(`Internal error: ${err}`, { status: 500 });
+      }
+
+      if (req.method === "GET") {
+        try {
+          const agentFilter = url.searchParams.get("agent");
+          const limitStr = url.searchParams.get("limit");
+          let list = this.bus.listByConversation(conversationId);
+          if (agentFilter)
+            list = list.filter(
+              (m) => m.src === agentFilter || m.dst === agentFilter
+            );
+          if (limitStr) {
+            const n = parseInt(limitStr, 10);
+            if (n > 0) list = list.slice(-n);
+          }
+          return Response.json({ messages: list });
+        } catch (err) {
+          console.error(
+            `[AgencyDO.fetch] Error in GET /api/conversations/${conversationId}/messages:`,
+            err
+          );
+          return new Response(`Internal error: ${err}`, { status: 500 });
+        }
       }
     }
 

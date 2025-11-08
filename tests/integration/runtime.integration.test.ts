@@ -19,7 +19,7 @@ describe("runtime integration (workers pool)", () => {
           (myself (DO now respond :to ?who :text ?text)))
       `;
       
-      await SELF.fetch("http://e2e.local/api/agents", {
+      await SELF.fetch("http://e2e.local/agency/default/api/agents", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ id: agentId, programSource: program }),
@@ -28,14 +28,13 @@ describe("runtime integration (workers pool)", () => {
       await wait(1000);
 
       // Step 1: Send user message
-      const postRes = await SELF.fetch("http://e2e.local/api/messages", {
+      const postRes = await SELF.fetch(`http://e2e.local/agency/default/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           src: "user",
           dst: agentId,
           type: "INFORM",
-          conversationId,
           content: { kind: "INFORM", factText: "hello" },
         }),
       });
@@ -52,7 +51,7 @@ describe("runtime integration (workers pool)", () => {
 
       // Step 2: Verify messages were created (user INFORM + assistant INFORM)
       const getRes = await SELF.fetch(
-        `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}`
+        `http://e2e.local/agency/default/api/conversations/${encodeURIComponent(conversationId)}/messages`
       );
       if (!getRes.ok) {
         const text = await getRes.text();
@@ -94,7 +93,7 @@ describe("runtime integration (workers pool)", () => {
           (myself (DO now respond :to ?who :text ?text)))
       `;
       
-      await SELF.fetch("http://e2e.local/api/agents", {
+      await SELF.fetch("http://e2e.local/agency/default/api/agents", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ id: agentId, programSource: program }),
@@ -103,14 +102,13 @@ describe("runtime integration (workers pool)", () => {
       await wait(1000);
 
       // Step 1: Send user message (creates commitment)
-      const postRes = await SELF.fetch("http://e2e.local/api/messages", {
+      const postRes = await SELF.fetch(`http://e2e.local/agency/default/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           src: "user",
           dst: agentId,
           type: "INFORM",
-          conversationId,
           content: { kind: "INFORM", factText: "test commitment" },
         }),
       });
@@ -121,7 +119,7 @@ describe("runtime integration (workers pool)", () => {
 
       // Step 2: Check agent commitments - should have executed commitments
       const commitRes = await SELF.fetch(
-        `http://e2e.local/api/agents/${agentId}/commitments`
+        `http://e2e.local/agency/default/api/agents/${agentId}/commitments`
       );
       if (!commitRes.ok) {
         const text = await commitRes.text();
@@ -157,7 +155,7 @@ describe("runtime integration (workers pool)", () => {
     `;
     
     // Create agent with program
-    const createRes = await SELF.fetch("http://e2e.local/api/agents", {
+    const createRes = await SELF.fetch("http://e2e.local/agency/default/api/agents", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ id: agentId, programSource: program }),
@@ -172,14 +170,13 @@ describe("runtime integration (workers pool)", () => {
     // Wait for agent initialization
     await wait(500);
 
-    const chatRes = await SELF.fetch("http://e2e.local/api/messages", {
+    const chatRes = await SELF.fetch(`http://e2e.local/agency/default/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         src: "user",
         dst: agentId,
         type: "INFORM",
-        conversationId,
         content: { kind: "INFORM", factText: "ping" },
       }),
     });
@@ -196,7 +193,7 @@ describe("runtime integration (workers pool)", () => {
     await wait(1500);
 
     const messagesRes = await SELF.fetch(
-      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}`
+      `http://e2e.local/agency/default/api/conversations/${encodeURIComponent(conversationId)}/messages`
     );
     if (!messagesRes.ok) {
       const text = await messagesRes.text();
@@ -209,7 +206,7 @@ describe("runtime integration (workers pool)", () => {
     expect(last.src).toBe(agentId);
     expect(last.content?.factText).toBe("hardcoded text!");
 
-    const agentsRes = await SELF.fetch("http://e2e.local/api/agents");
+    const agentsRes = await SELF.fetch("http://e2e.local/agency/default/api/agents");
     if (!agentsRes.ok) {
       const text = await agentsRes.text();
       throw new Error(`GET /api/agents failed: ${agentsRes.status} ${text}`);
@@ -227,7 +224,7 @@ describe("runtime integration (workers pool)", () => {
     `;
 
     // Create agent with program
-    const createRes = await SELF.fetch("http://e2e.local/api/agents", {
+    const createRes = await SELF.fetch("http://e2e.local/agency/default/api/agents", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -250,7 +247,7 @@ describe("runtime integration (workers pool)", () => {
 
     // Verify agent exists
     const getRes = await SELF.fetch(
-      `http://e2e.local/api/agents/${agentId}`
+      `http://e2e.local/agency/default/api/agents/${agentId}`
     );
     expect(getRes.ok).toBe(true);
 
@@ -261,14 +258,13 @@ describe("runtime integration (workers pool)", () => {
 
     // Send message to verify it works
     const conversationId = "conv-new-agent";
-    const chatRes = await SELF.fetch("http://e2e.local/api/messages", {
+    const chatRes = await SELF.fetch(`http://e2e.local/agency/default/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         src: "user",
         dst: agentId,
         type: "INFORM",
-        conversationId,
         content: { kind: "INFORM", factText: "test" },
       }),
     });
@@ -279,7 +275,7 @@ describe("runtime integration (workers pool)", () => {
 
     // Verify response
     const messagesRes = await SELF.fetch(
-      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}`
+      `http://e2e.local/agency/default/api/conversations/${encodeURIComponent(conversationId)}/messages`
     );
     const messagesData = await messagesRes.json<any>();
     const messages = messagesData.messages as any[];
@@ -298,7 +294,7 @@ describe("runtime integration (workers pool)", () => {
       (commit (?who INFORM ?text) TRUE (updatetest (DO now echo :to ?who :text "version 1")))
     `;
 
-    await SELF.fetch("http://e2e.local/api/agents", {
+    await SELF.fetch("http://e2e.local/agency/default/api/agents", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -318,7 +314,7 @@ describe("runtime integration (workers pool)", () => {
     `;
 
     const updateRes = await SELF.fetch(
-      `http://e2e.local/api/agents/${agentId}`,
+      `http://e2e.local/agency/default/api/agents/${agentId}`,
       {
         method: "PUT",
         headers: { "content-type": "application/json" },
@@ -335,14 +331,13 @@ describe("runtime integration (workers pool)", () => {
 
     // Verify updated program works
     const conversationId = "conv-update-test";
-    await SELF.fetch("http://e2e.local/api/messages", {
+    await SELF.fetch(`http://e2e.local/agency/default/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         src: "user",
         dst: agentId,
         type: "INFORM",
-        conversationId,
         content: { kind: "INFORM", factText: "test update" },
       }),
     });
@@ -351,7 +346,7 @@ describe("runtime integration (workers pool)", () => {
     await wait(1500);
 
     const messagesRes = await SELF.fetch(
-      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}`
+      `http://e2e.local/agency/default/api/conversations/${encodeURIComponent(conversationId)}/messages`
     );
     const messagesData = await messagesRes.json<any>();
     const messages = messagesData.messages as any[];
@@ -370,7 +365,7 @@ describe("runtime integration (workers pool)", () => {
       (capabilities := (respond TRUE) (echo TRUE))
     `;
 
-    const createRes = await SELF.fetch("http://e2e.local/api/agents", {
+    const createRes = await SELF.fetch("http://e2e.local/agency/default/api/agents", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -386,7 +381,7 @@ describe("runtime integration (workers pool)", () => {
 
     // Verify agent was created with LLM sampling enabled
     const agentRes = await SELF.fetch(
-      `http://e2e.local/api/agents/${agentId}`
+      `http://e2e.local/agency/default/api/agents/${agentId}`
     );
     expect(agentRes.ok).toBe(true);
     const agentData = await agentRes.json<any>();
@@ -406,7 +401,7 @@ describe("runtime integration (workers pool)", () => {
         (time-agent (DO (+ now 1) echo :to ?who :text "delayed response")))
     `;
 
-    await SELF.fetch("http://e2e.local/api/agents", {
+    await SELF.fetch("http://e2e.local/agency/default/api/agents", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -419,14 +414,13 @@ describe("runtime integration (workers pool)", () => {
     await wait(500);
 
     // Send message
-    await SELF.fetch("http://e2e.local/api/messages", {
+    await SELF.fetch(`http://e2e.local/agency/default/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         src: "user",
         dst: agentId,
         type: "INFORM",
-        conversationId,
         content: { kind: "INFORM", factText: "test time" },
       }),
     });
@@ -436,7 +430,7 @@ describe("runtime integration (workers pool)", () => {
 
     // Check commitments - should have one with dueAt = now + 1
     const commitRes = await SELF.fetch(
-      `http://e2e.local/api/agents/${agentId}/commitments`
+      `http://e2e.local/agency/default/api/agents/${agentId}/commitments`
     );
     const commitData = await commitRes.json<any>();
     const commitments = commitData.commitments as any[];
@@ -466,7 +460,7 @@ describe("runtime integration (workers pool)", () => {
         (hybrid-agent (DO now echo :to ?who :text ?text)))
     `;
 
-    await SELF.fetch("http://e2e.local/api/agents", {
+    await SELF.fetch("http://e2e.local/agency/default/api/agents", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -479,14 +473,13 @@ describe("runtime integration (workers pool)", () => {
     await wait(500);
 
     // Send message
-    await SELF.fetch("http://e2e.local/api/messages", {
+    await SELF.fetch(`http://e2e.local/agency/default/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         src: "user",
         dst: agentId,
         type: "INFORM",
-        conversationId,
         content: { kind: "INFORM", factText: "hybrid test" },
       }),
     });
@@ -496,7 +489,7 @@ describe("runtime integration (workers pool)", () => {
 
     // Verify response
     const messagesRes = await SELF.fetch(
-      `http://e2e.local/api/messages?conversation=${encodeURIComponent(conversationId)}`
+      `http://e2e.local/agency/default/api/conversations/${encodeURIComponent(conversationId)}/messages`
     );
     const messagesData = await messagesRes.json<any>();
     const messages = messagesData.messages as any[];

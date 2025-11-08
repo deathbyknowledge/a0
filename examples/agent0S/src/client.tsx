@@ -4,7 +4,7 @@ import React, {useEffect, useMemo, useRef, useState} from "react";
 // =============================
 // Agent‑0 Workbench — single‑file React UI
 // - Tailwind only, no external deps
-// - Talks to your existing Worker endpoints under /api/*
+// - Talks to your Worker endpoints under /agency/:agencyName/api/*
 // - Two screens: Workbench (run/build) and Playground (focused chat)
 // =============================
 
@@ -66,6 +66,7 @@ type MentalCondition =
   | { kind: "NOT"; child: MentalCondition };
 
 // ---- helpers
+const AGENCY_NAME = "default"; // Default agency name
 const fmtTime = (sec?: number) => sec ? new Date(sec * 1000).toLocaleTimeString() : "—";
 const cls = (...xs: (string | false | null | undefined)[]) => xs.filter(Boolean).join(" ");
 
@@ -791,7 +792,7 @@ export default function Agent0Workbench(){
 
   // ---------- loaders
   async function loadAgents(){
-    const data = await api<{agents: string[]}>("/api/agents");
+    const data = await api<{agents: string[]}>(`/agency/${AGENCY_NAME}/api/agents`);
     setAgents(data.agents || []);
     if (data.agents?.length && !agentId) {
       setAgentId(data.agents[0]);
@@ -799,28 +800,28 @@ export default function Agent0Workbench(){
   }
   async function loadInfo(){
     if (!agentId) return;
-    const data = await api<AgentInfo>(`/api/agents/${encodeURIComponent(agentId)}`);
+    const data = await api<AgentInfo>(`/agency/${AGENCY_NAME}/api/agents/${encodeURIComponent(agentId)}`);
     setInfo(data);
     setProgramSrc(data.programSource || "");
   }
   async function loadChat(){
     if (!agentId) return;
-    const data = await api<{messages: Message[]}>(`/api/messages?conversation=${encodeURIComponent(conversationId)}`);
+    const data = await api<{messages: Message[]}>(`/agency/${AGENCY_NAME}/api/conversations/${encodeURIComponent(conversationId)}/messages`);
     setMessages(data.messages || []);
   }
   async function loadBeliefs(){
     if (!agentId) return;
-    const data = await api<{current: Belief[]}>(`/api/agents/${encodeURIComponent(agentId)}/beliefs`);
+    const data = await api<{current: Belief[]}>(`/agency/${AGENCY_NAME}/api/agents/${encodeURIComponent(agentId)}/beliefs`);
     setBeliefs(data.current || []);
   }
   async function loadCommitments(){
     if (!agentId) return;
-    const data = await api<{commitments: Commitment[]}>(`/api/agents/${encodeURIComponent(agentId)}/commitments`);
+    const data = await api<{commitments: Commitment[]}>(`/agency/${AGENCY_NAME}/api/agents/${encodeURIComponent(agentId)}/commitments`);
     setCommitments(data.commitments || []);
   }
   async function loadRules(){
     if (!agentId) return;
-    const data = await api<{rules:any[]}>(`/api/agents/${encodeURIComponent(agentId)}/rules`);
+    const data = await api<{rules:any[]}>(`/agency/${AGENCY_NAME}/api/agents/${encodeURIComponent(agentId)}/rules`);
     setRules(data.rules || []);
   }
 
@@ -834,11 +835,10 @@ export default function Agent0Workbench(){
     if (!input.trim() || !agentId) return;
     const text = input.trim();
     setInput("");
-    await api("/api/messages",{method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({
+    await api(`/agency/${AGENCY_NAME}/api/conversations/${encodeURIComponent(conversationId)}/messages`,{method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({
       src: "user",
       dst: agentId,
       type: "INFORM",
-      conversationId,
       content: { kind: "INFORM", factText: text }
     })});
     await refreshAll();
@@ -859,11 +859,10 @@ export default function Agent0Workbench(){
     if (action.kind === "REQUEST") msgType = "REQUEST";
     else if (action.kind === "UNREQUEST") msgType = "UNREQUEST";
     
-    await api("/api/messages",{method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({
+    await api(`/agency/${AGENCY_NAME}/api/conversations/${encodeURIComponent(conversationId)}/messages`,{method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({
       src: "user",
       dst: action.kind === "INFORM" || action.kind === "REQUEST" || action.kind === "UNREQUEST" ? action.to : agentId,
       type: msgType,
-      conversationId,
       content: serializeAction(action)
     })});
     await refreshAll();
@@ -874,7 +873,7 @@ export default function Agent0Workbench(){
     const id = prompt("New agent id:", "agent-1");
     if (!id) return;
     const starter = `(timegrain := 500)\n(capabilities := (respond TRUE) (echo TRUE))\n(commit (?who INFORM ?text) TRUE (myself (DO now respond :to ?who :text ?text)))`;
-    await api("/api/agents", {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({id, programSource: starter})});
+    await api(`/agency/${AGENCY_NAME}/api/agents`, {method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({id, programSource: starter})});
     await loadAgents();
     setAgentId(id);
     await refreshAll();
@@ -883,7 +882,7 @@ export default function Agent0Workbench(){
   async function previewProgram(){
     setBusy("preview");
     try{
-      const data = await api(`/api/program/preview`,{method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({agentId, text: programSrc})});
+      const data = await api(`/agency/${AGENCY_NAME}/api/program/preview`,{method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({agentId, text: programSrc})});
       setPreview(data);
     } finally { setBusy(null); }
   }
@@ -891,7 +890,7 @@ export default function Agent0Workbench(){
   async function installProgram(){
     setBusy("install");
     try{
-      await api(`/api/program`,{method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({agentId, text: programSrc})});
+      await api(`/agency/${AGENCY_NAME}/api/program`,{method:"POST", headers:{"content-type":"application/json"}, body: JSON.stringify({agentId, text: programSrc})});
       await loadInfo();
     } finally { setBusy(null); }
   }
@@ -901,7 +900,7 @@ export default function Agent0Workbench(){
     const proto = location.protocol === "https:" ? "wss" : "ws";
     try{
       setWsState("connecting");
-      const ws = new WebSocket(`${proto}://${location.host}/`);
+      const ws = new WebSocket(`${proto}://${location.host}/agency/${AGENCY_NAME}`);
       wsRef.current = ws;
       ws.onopen = ()=> setWsState("open");
       ws.onclose = ()=> setWsState("closed");
