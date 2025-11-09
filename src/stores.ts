@@ -12,6 +12,9 @@ import type {
   RefrainAction,
 } from "./types";
 import { nowSec, actionCancelKey } from "./utils";
+import { createLogger } from "./logger";
+
+const logger = createLogger("Stores");
 
 export class BeliefStore {
   private beliefs: Belief[] = [];
@@ -215,8 +218,8 @@ export class CommitmentLedger {
     if (this.scopeAgentId) {
       c.toAgentId = this.scopeAgentId;
     }
-    console.log(
-      `[CommitmentLedger] Adding commitment for agent ${c.toAgentId}:`,
+    logger.internal(
+      `Adding commitment for agent ${c.toAgentId}`,
       {
         id: c.id,
         action: c.payload,
@@ -234,8 +237,8 @@ export class CommitmentLedger {
           existing.dueAt === c.dueAt && existing.status === "pending"
       );
       if (existingSame.length > 0) {
-        console.log(
-          `[CommitmentLedger] Skipping duplicate commitment with actionKey ${c.actionKey} and dueAt ${c.dueAt}`
+        logger.internal(
+          `Skipping duplicate commitment with actionKey ${c.actionKey} and dueAt ${c.dueAt}`
         );
         return; // Skip adding duplicate
       }

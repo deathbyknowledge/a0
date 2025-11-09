@@ -9,6 +9,7 @@ import type {
 } from "./types";
 import { actionKey, actionCancelKey } from "./utils";
 import type { DslEngine } from "./engine";
+import { createLogger } from "./logger";
 import type { BeliefStore, CommitmentLedger } from "./stores";
 import type { ScopedCapabilityRegistry, TickContext } from "./capabilities";
 
@@ -29,13 +30,17 @@ export class PreconditionFailedError extends Error {
 export class Agent {
   public program?: { engine: DslEngine }; // DslEngine; set by runtime
   public currentConversationId?: string; // Temporarily set during execution for legacy capabilities
+  private logger = createLogger("Agent");
+  
   constructor(
     public readonly id: string,
     public readonly bus: any,
     public readonly beliefs: BeliefStore,
     public readonly commitments: CommitmentLedger,
     public readonly caps: ScopedCapabilityRegistry
-  ) {}
+  ) {
+    this.logger = createLogger(`Agent:${id}`);
+  }
 
   async assimilateInbox(inbox: Message[]): Promise<void> {
     for (const m of inbox) {
@@ -180,8 +185,8 @@ export class Agent {
       case "DO": {
         const cap = this.caps.get(a.name);
         if (!cap) throw new Error(`unknown capability: ${a.name}`);
-        console.log(
-          `[Agent.execAction] Agent ${this.id} executing capability:`,
+        this.logger.capability(
+          `Agent ${this.id} executing capability ${a.name}`,
           {
             capability: a.name,
             args: a.args,
@@ -199,13 +204,9 @@ export class Agent {
         // Temporarily set conversationId for legacy capabilities
         this.currentConversationId = conversationId;
         try {
-          console.log(
-            `[Agent.execAction] Calling capability exec for ${a.name}`
-          );
+          this.logger.internal(`Calling capability exec for ${a.name}`);
           await cap.exec(this, a.args, context);
-          console.log(
-            `[Agent.execAction] Capability exec completed for ${a.name}`
-          );
+          this.logger.internal(`Capability exec completed for ${a.name}`);
         } finally {
           this.currentConversationId = undefined;
         }

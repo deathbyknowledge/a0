@@ -1,3 +1,7 @@
+import { createLogger } from "./logger";
+
+const logger = createLogger("PersistedObject");
+
 type Options = {
   /** Prefix all keys */
   prefix?: string;
@@ -32,15 +36,15 @@ export function PersistedObject<T extends Record<string, unknown>>(
 
     return new Proxy(value, {
       set(target, prop, val) {
-        console.warn(
-          `⚠️ PersistedObject: Mutation detected on ${propName}.${String(prop)}. ` +
+        logger.error(
+          `⚠️ Mutation detected on ${propName}.${String(prop)}. ` +
           `This will NOT persist. Use reassignment: obj.${propName} = { ...obj.${propName}, ${String(prop)}: value }`
         );
         return Reflect.set(target, prop, val);
       },
       deleteProperty(target, prop) {
-        console.warn(
-          `⚠️ PersistedObject: Delete detected on ${propName}.${String(prop)}. ` +
+        logger.error(
+          `⚠️ Delete detected on ${propName}.${String(prop)}. ` +
           `This will NOT persist. Use reassignment to remove properties.`
         );
         return Reflect.deleteProperty(target, prop);

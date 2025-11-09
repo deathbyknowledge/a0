@@ -15,6 +15,7 @@ import {
 } from "./capabilities";
 import type { AgencyDO } from "./agency";
 import { PersistedObject } from "./state";
+import { createLogger } from "./logger";
 
 /** Bus proxy used by Agent: posts to Agency, but provides .sql passthrough for local logs */
 class BusProxy {
@@ -75,6 +76,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
   private commitments!: CommitmentLedger;
   private agent!: Agent;
   private bus!: BusProxy;
+  private logger = createLogger("AgentDO");
 
   constructor(ctx: DurableObjectState, env: RuntimeEnv) {
     super(ctx, env);
@@ -154,7 +156,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
         this.loadPersistedProgram();
       }
     } catch (err) {
-      console.error(`[AgentDO.constructor] Error initializing AgentDO:`, err);
+      this.logger.error("Error initializing AgentDO", err);
       throw err;
     }
   }
@@ -171,10 +173,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
           LLM_MODEL: config.oracle.model,
         });
     } catch (err) {
-      console.error(
-        `[AgentDO.initializeFromConfig] Error initializing config:`,
-        err
-      );
+      this.logger.error("Error initializing config", err);
       throw err;
     }
   }
@@ -187,10 +186,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
       const spec = pc.compile(this.profile.programSource);
       this.agent.program = { engine: new DslEngine(spec.rules) };
     } catch (err) {
-      console.error(
-        `[AgentDO.loadPersistedProgram] Error loading program for agent ${this.info.agentId}:`,
-        err
-      );
+      this.logger.error(`Error loading program for agent ${this.info.agentId}`, err);
     }
   }
 
@@ -285,23 +281,17 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
           }),
         })
         .catch((err) => {
-          console.error(
-            `[AgentDO.applyProgramSpec] Error publishing directory:`,
-            err
-          );
+          this.logger.error("Error publishing directory", err);
         });
     } catch (err) {
-      console.error(
-        `[AgentDO.applyProgramSpec] Error applying program spec for agent ${this.profile?.id}:`,
-        err
-      );
+      this.logger.error(`Error applying program spec for agent ${this.profile?.id}`, err);
       throw err;
     }
   }
 
   private async tick() {
     try {
-      console.log("[AgentDO.tick] Ticking agent", this.profile.id, nowSec());
+      this.logger.agent(`Ticking agent ${this.profile.id} at ${nowSec()}`);
       const now = nowSec();
 
       // 1. Drain inbox from Agency
@@ -333,10 +323,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
       // 5. Schedule next tick
       await this.scheduleNextAlarm();
     } catch (err) {
-      console.error(
-        `[AgentDO.tick] Error during tick for agent ${this.profile?.id}:`,
-        err
-      );
+      this.logger.error(`Error during tick for agent ${this.profile?.id}`, err);
       throw err;
     }
   }
@@ -357,17 +344,12 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
     try {
       // Agent should be initialized in constructor or /internal/init
       if (!this.agent) {
-        console.error(
-          `[AgentDO.alarm] Agent not initialized for ${this.info.agentId}`
-        );
+        this.logger.error(`Agent not initialized for ${this.info.agentId}`);
         return;
       }
       await this.tick();
     } catch (err) {
-      console.error(
-        `[AgentDO.alarm] Error in alarm handler for agent ${this.profile?.id}:`,
-        err
-      );
+      this.logger.error(`Error in alarm handler for agent ${this.profile?.id}`, err);
       throw err;
     }
   }
@@ -421,7 +403,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
         await this.scheduleNextAlarm();
         return Response.json({ ok: true });
       } catch (err) {
-        console.error(`[AgentDO.fetch] Error in /internal/init:`, err);
+        this.logger.error("Error in /internal/init", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -430,7 +412,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
       return new Response("Internal error: agent not init", { status: 500 });
 
     const agentId = this.info.agentId;
-    console.log(`[AgentDO.fetch] Agent ID: ${agentId}`);
+    this.logger.internal(`Agent ID: ${agentId}`);
 
     // Agent should be initialized in constructor (existing) or /internal/init (new)
     if (!this.agent) {
@@ -443,7 +425,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
         await this.tick();
         return Response.json({ ok: true });
       } catch (err) {
-        console.error(`[AgentDO.fetch] Error in /internal/wake:`, err);
+        this.logger.error("Error in /internal/wake", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -462,7 +444,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
           nextAlarmDue,
         });
       } catch (err) {
-        console.error(`[AgentDO.fetch] Error in /info:`, err);
+        this.logger.error("Error in /info", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -541,7 +523,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
 
         return Response.json({ diff, newSpec, currentSpec });
       } catch (err) {
-        console.error(`[AgentDO.fetch] Error in /program/preview:`, err);
+        this.logger.error("Error in /program/preview", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -554,7 +536,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
         await this.scheduleNextAlarm();
         return Response.json({ ok: true });
       } catch (err) {
-        console.error(`[AgentDO.fetch] Error in /program POST:`, err);
+        this.logger.error("Error in /program POST", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -564,7 +546,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
       try {
         return Response.json({ current: this.beliefs.allCurrent() });
       } catch (err) {
-        console.error(`[AgentDO.fetch] Error in /beliefs:`, err);
+        this.logger.error("Error in /beliefs", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -584,7 +566,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
         if (status) xs = xs.filter((c) => c.status === status);
         return Response.json({ commitments: xs });
       } catch (err) {
-        console.error(`[AgentDO.fetch] Error in /commitments:`, err);
+        this.logger.error("Error in /commitments", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -598,7 +580,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
           })),
         });
       } catch (err) {
-        console.error(`[AgentDO.fetch] Error in /rules:`, err);
+        this.logger.error("Error in /rules", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -610,7 +592,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
         });
         return Response.json({ capabilities });
       } catch (err) {
-        console.error(`[AgentDO.fetch] Error in /capabilities:`, err);
+        this.logger.error("Error in /capabilities", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -678,7 +660,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
           actionKey: hash,
         });
       } catch (err) {
-        console.error(`[AgentDO.fetch] Error in /dry-run:`, err);
+        this.logger.error("Error in /dry-run", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }

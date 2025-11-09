@@ -1,4 +1,7 @@
 import type { Action, MessageType, MentalCondition } from "./types";
+import { createLogger } from "./logger";
+
+const logger = createLogger("DSL");
 export type Truth = "T" | "F" | "U";
 export type S = string | number | S[]; // S-expression AST
 
@@ -293,7 +296,7 @@ export function parseAction(sexpr: S, now: number, agentId: string): Action | nu
         return null;
     }
   } catch (err) {
-    console.warn(`Failed to parse action S-expr:`, sexpr, err);
+    logger.internal("Failed to parse action S-expr", { sexpr, error: err });
     return null;
   }
 }
@@ -327,7 +330,7 @@ export function parseAgent0Text(text: string, now: number, agentId: string): Act
         }
       }
     } catch (err) {
-      console.warn(`Failed to parse line: ${line}`, err);
+      logger.internal(`Failed to parse line: ${line}`, err);
     }
   }
   

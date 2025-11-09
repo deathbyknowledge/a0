@@ -3,9 +3,12 @@ import { DurableObject } from "cloudflare:workers";
 import type { Message, RuntimeEnv } from "./types";
 import { nowSec } from "./utils";
 import type { RuntimeConfig } from "./config";
+import { createLogger } from "./logger";
 
 /** Central Bus with messages only */
 class Bus {
+  private logger = createLogger("Bus");
+
   constructor(private sql: SqlStorage) {
     try {
       this.sql.exec(`
@@ -23,7 +26,7 @@ class Bus {
       CREATE INDEX IF NOT EXISTS idx_messages_dst_unacked ON messages(dst, acked, id);
     `);
     } catch (err) {
-      console.error(`[Bus.constructor] Error initializing Bus schema:`, err);
+      this.logger.error("Error initializing Bus schema", err);
       throw err;
     }
   }
@@ -45,10 +48,7 @@ class Bus {
       const id = Number(r.one().id);
       return { ...msg, id, sentAt };
     } catch (err) {
-      console.error(
-        `[Bus.send] Error sending message from ${msg.src} to ${msg.dst}:`,
-        err
-      );
+      this.logger.error(`Error sending message from ${msg.src} to ${msg.dst}`, err);
       throw err;
     }
   }
@@ -82,10 +82,7 @@ class Bus {
         content: JSON.parse(r.contentJson),
       }));
     } catch (err) {
-      console.error(
-        `[Bus.drainInbox] Error draining inbox for agent ${agentId}:`,
-        err
-      );
+      this.logger.error(`Error draining inbox for agent ${agentId}`, err);
       throw err;
     }
   }
@@ -109,10 +106,7 @@ class Bus {
         content: JSON.parse(r.contentJson),
       }));
     } catch (err) {
-      console.error(
-        `[Bus.listByConversation] Error listing conversation ${conversation}:`,
-        err
-      );
+      this.logger.error(`Error listing conversation ${conversation}`, err);
       throw err;
     }
   }
@@ -127,10 +121,7 @@ class Bus {
         .one();
       return Number(row?.c ?? 0);
     } catch (err) {
-      console.error(
-        `[Bus.unreadFor] Error getting unread count for agent ${agentId}:`,
-        err
-      );
+      this.logger.error(`Error getting unread count for agent ${agentId}`, err);
       throw err;
     }
   }
@@ -142,6 +133,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
   private sql: SqlStorage;
   private bus: Bus;
   private ws = new Set<WebSocket>();
+  private logger = createLogger("AgencyDO");
 
   constructor(ctx: DurableObjectState, env: RuntimeEnv) {
     super(ctx, env);
@@ -161,7 +153,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
         );
       `);
     } catch (err) {
-      console.error(`[AgencyDO.constructor] Error initializing AgencyDO:`, err);
+      this.logger.error("Error initializing AgencyDO", err);
       throw err;
     }
   }
@@ -232,7 +224,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
         const out = this.bus.drainInbox(agentId, limit ?? 512);
         return Response.json({ messages: out });
       } catch (err) {
-        console.error(`[AgencyDO.fetch] Error in /bus/drain:`, err);
+        this.logger.error("Error in /bus/drain", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -245,7 +237,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
         // Agent will process message on next scheduled tick
         return Response.json({ ok: true, messageId: saved.id });
       } catch (err) {
-        console.error(`[AgencyDO.fetch] Error in /bus/send:`, err);
+        this.logger.error("Error in /bus/send", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -268,7 +260,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
         }
         return Response.json({ ok: true });
       } catch (err) {
-        console.error(`[AgencyDO.fetch] Error in /registry/setCaps:`, err);
+        this.logger.error("Error in /registry/setCaps", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -286,7 +278,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
         }
         return Response.json({ directory: [...dir.entries()] });
       } catch (err) {
-        console.error(`[AgencyDO.fetch] Error in /registry/directory:`, err);
+        this.logger.error("Error in /registry/directory", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -315,10 +307,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
           // Agent will process message on next scheduled tick
           return Response.json({ ok: true, messageId: saved.id });
         } catch (err) {
-          console.error(
-            `[AgencyDO.fetch] Error in POST /api/conversations/${conversationId}/messages:`,
-            err
-          );
+          this.logger.error(`Error in POST /api/conversations/${conversationId}/messages`, err);
           return new Response(`Internal error: ${err}`, { status: 500 });
         }
       }
@@ -338,10 +327,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
           }
           return Response.json({ messages: list });
         } catch (err) {
-          console.error(
-            `[AgencyDO.fetch] Error in GET /api/conversations/${conversationId}/messages:`,
-            err
-          );
+          this.logger.error(`Error in GET /api/conversations/${conversationId}/messages`, err);
           return new Response(`Internal error: ${err}`, { status: 500 });
         }
       }
@@ -354,7 +340,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
           .toArray() as any[];
         return Response.json({ agents: rows.map((r) => r.id) });
       } catch (err) {
-        console.error(`[AgencyDO.fetch] Error in /api/agents GET:`, err);
+        this.logger.error("Error in /api/agents GET", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -375,7 +361,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
         });
         return Response.json({ ok: true, agentId: id });
       } catch (err) {
-        console.error(`[AgencyDO.fetch] Error in /api/agents POST:`, err);
+        this.logger.error("Error in /api/agents POST", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -395,10 +381,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
           const info = await r.json<any>();
           return Response.json({ ...info, unreadCount: unread });
         } catch (err) {
-          console.error(
-            `[AgencyDO.fetch] Error in /api/agents/${id} GET:`,
-            err
-          );
+          this.logger.error(`Error in /api/agents/${id} GET`, err);
           return new Response(`Internal error: ${err}`, { status: 500 });
         }
       }
@@ -418,10 +401,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
             headers: prox.headers,
           });
         } catch (err) {
-          console.error(
-            `[AgencyDO.fetch] Error forwarding GET /${rest} to agent ${id}:`,
-            err
-          );
+          this.logger.error(`Error forwarding GET /${rest} to agent ${id}`, err);
           return new Response(`Internal error: ${err}`, { status: 500 });
         }
       }
@@ -439,10 +419,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
             headers: prox.headers,
           });
         } catch (err) {
-          console.error(
-            `[AgencyDO.fetch] Error forwarding PUT /program to agent ${id}:`,
-            err
-          );
+          this.logger.error(`Error forwarding PUT /program to agent ${id}`, err);
           return new Response(`Internal error: ${err}`, { status: 500 });
         }
       }
@@ -464,7 +441,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
           headers: r.headers,
         });
       } catch (err) {
-        console.error(`[AgencyDO.fetch] Error in /api/program/preview:`, err);
+        this.logger.error("Error in /api/program/preview", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -481,7 +458,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
           headers: r.headers,
         });
       } catch (err) {
-        console.error(`[AgencyDO.fetch] Error in /api/program POST:`, err);
+        this.logger.error("Error in /api/program POST", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
@@ -499,7 +476,7 @@ export class AgencyDO extends DurableObject<RuntimeEnv> {
           headers: r.headers,
         });
       } catch (err) {
-        console.error(`[AgencyDO.fetch] Error in /api/dry-run:`, err);
+        this.logger.error("Error in /api/dry-run", err);
         return new Response(`Internal error: ${err}`, { status: 500 });
       }
     }
