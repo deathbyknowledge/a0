@@ -7,7 +7,6 @@ import type { MentalCondition, RuntimeEnv } from "./types";
 export type {
   RuntimeConfig,
   AgentConfig,
-  LLMConfig,
   OracleConfig,
 } from "./config";
 export type { Agent } from "./agent";
@@ -18,6 +17,21 @@ export type {
   Message,
   MentalCondition,
 } from "./types";
+export {
+  parseSExpr,
+  parseAction,
+  parseAgent0Text,
+  evaluateTimeExpr,
+  parseMentalCondition,
+  flattenSExprText,
+  resolveAgentId,
+  parseKvArgs,
+  ProgramCompiler,
+  type CompiledProgram,
+  type DslCommitRuleSpec,
+  type S,
+  type Truth,
+} from "./dsl";
 import { AgencyDO } from "./agency";
 import { AgentDO } from "./agent_do";
 

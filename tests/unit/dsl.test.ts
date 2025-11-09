@@ -86,22 +86,6 @@ describe('dsl compilation', () => {
     expect(spec.capabilityDefs[1].precond?.kind).toBe('TRUE');
   });
 
-  it('compiles llm-sampling flag', () => {
-    const prog1 = `(llm-sampling := true)`;
-    const pc1 = new ProgramCompiler('assistant');
-    const spec1 = pc1.compile(prog1);
-    expect(spec1.llmSamplingEnabled).toBe(true);
-
-    const prog2 = `(llm-sampling := false)`;
-    const pc2 = new ProgramCompiler('assistant');
-    const spec2 = pc2.compile(prog2);
-    expect(spec2.llmSamplingEnabled).toBe(false);
-
-    const prog3 = `(timegrain := 500)`;
-    const pc3 = new ProgramCompiler('assistant');
-    const spec3 = pc3.compile(prog3);
-    expect(spec3.llmSamplingEnabled).toBe(false); // default false
-  });
 });
 
 describe('dsl time arithmetic', () => {

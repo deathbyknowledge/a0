@@ -4,7 +4,6 @@ import { CapabilityRegistry } from ".";
 
 interface AgentProfile {
   timegrainMs: number;
-  llmSamplingEnabled: boolean;
   allowedCaps: string[];
   capPreconds: Record<string, MentalCondition | undefined>;
   programSource: string | null;

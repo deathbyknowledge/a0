@@ -8,8 +8,6 @@
 import { createRuntime } from "../src/index";
 
 const { handler, Agency, Agent } = createRuntime({
-  // Echo sampler for tests - returns the prompt as-is
-  llmSampler: async (prompt: string) => prompt,
   capabilities: [
     {
       name: "respond",

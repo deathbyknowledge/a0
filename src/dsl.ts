@@ -70,7 +70,6 @@ export function parseSExpr(src: string): S[] {
 /* === Runtime domain types (import these from your lib if you split files) === */
 export interface CompiledProgram {
   timegrainMs: number;
-  llmSamplingEnabled: boolean;
   capabilityDefs: { name: string; precond?: MentalCondition }[];
   initialBeliefs: string[];
   rules: DslCommitRuleSpec[];
@@ -173,6 +172,168 @@ export function parseMentalCondition(
   return { kind: "B", queryText: flattenText(s) };
 }
 
+/**
+ * Flatten S-expression into plain text
+ */
+export function flattenSExprText(s: S): string {
+  if (Array.isArray(s)) {
+    return s.map((x) => flattenSExprText(x)).join(" ");
+  }
+  return String(s);
+}
+
+/**
+ * Resolve agent identifier (e.g., "me" or "myself" → agent ID)
+ */
+export function resolveAgentId(agentId: string, a: S): string {
+  const s = String(a);
+  if (s === "me" || s === "myself") return agentId;
+  return s;
+}
+
+/**
+ * Parse key-value arguments (:key val :key2 val2 ...)
+ */
+export function parseKvArgs(items: S[]): Record<string, any> {
+  const args: Record<string, any> = {};
+  for (let i = 0; i < items.length; i += 2) {
+    const k = String(items[i]);
+    if (!k.startsWith(":")) continue;
+    const v = items[i + 1];
+    args[k.slice(1)] = Array.isArray(v) 
+      ? v.map(String).join(" ")
+      : typeof v === "number" ? v : String(v);
+  }
+  return args;
+}
+
+/**
+ * Parse a single Action from S-expression.
+ * Used by both DSL compilation and LLM output parsing.
+ * 
+ * @param sexpr - S-expression representing an action
+ * @param now - Current timestamp for resolving time expressions
+ * @param agentId - Agent ID for resolving "myself" references
+ * @returns Parsed Action object or null if parsing fails
+ */
+export function parseAction(sexpr: S, now: number, agentId: string): Action | null {
+  if (!Array.isArray(sexpr)) return null;
+  
+  const kind = String(sexpr[0]).toUpperCase();
+  
+  try {
+    switch (kind) {
+      case "INFORM": {
+        const [, t, to, ...textParts] = sexpr;
+        return {
+          kind: "INFORM",
+          to: String(to),
+          factText: textParts.map(x => flattenSExprText(x)).join(" "),
+          t: evaluateTimeExpr(t, now)
+        };
+      }
+      case "REQUEST": {
+        const [, t, to, innerAction] = sexpr;
+        const inner = parseAction(innerAction as S, now, agentId);
+        if (!inner) return null;
+        return {
+          kind: "REQUEST",
+          to: String(to),
+          action: inner,
+          t: evaluateTimeExpr(t, now)
+        };
+      }
+      case "UNREQUEST": {
+        const [, t, to, innerAction] = sexpr;
+        const inner = parseAction(innerAction as S, now, agentId);
+        if (!inner) return null;
+        return {
+          kind: "UNREQUEST",
+          to: String(to),
+          action: inner,
+          t: evaluateTimeExpr(t, now)
+        };
+      }
+      case "DO": {
+        const [, t, name, ...kvPairs] = sexpr;
+        const args = parseKvArgs(kvPairs as S[]);
+        return {
+          kind: "DO",
+          name: String(name),
+          args,
+          t: evaluateTimeExpr(t, now)
+        };
+      }
+      case "IF": {
+        const [, cond, innerAction] = sexpr;
+        const inner = parseAction(innerAction as S, now, agentId);
+        if (!inner) return null;
+        const parsedCond = parseMentalCondition(
+          cond as S,
+          (a) => resolveAgentId(agentId, a),
+          (s) => flattenSExprText(s),
+          (s) => parseAction(s, now, agentId) as Action
+        );
+        return {
+          kind: "IF",
+          cond: parsedCond,
+          action: inner
+        };
+      }
+      case "REFRAIN": {
+        const [, innerAction] = sexpr;
+        const inner = parseAction(innerAction as S, now, agentId);
+        if (!inner) return null;
+        return {
+          kind: "REFRAIN",
+          action: inner
+        };
+      }
+      default:
+        return null;
+    }
+  } catch (err) {
+    console.warn(`Failed to parse action S-expr:`, sexpr, err);
+    return null;
+  }
+}
+
+/**
+ * Parse Agent-0 text output (typically from LLM) into typed Actions.
+ * Stops parsing at (DO now noop) terminator.
+ * 
+ * @param text - Raw text containing Agent-0 actions (one per line)
+ * @param now - Current timestamp
+ * @param agentId - Agent ID for resolving "myself" references
+ * @returns Array of parsed Action objects
+ */
+export function parseAgent0Text(text: string, now: number, agentId: string): Action[] {
+  const actions: Action[] = [];
+  const lines = text.split("\n").map(l => l.trim()).filter(l => l && !l.startsWith(";"));
+  
+  for (const line of lines) {
+    try {
+      const sexprs = parseSExpr(line);
+      if (sexprs.length === 0) continue;
+      
+      for (const sexpr of sexprs) {
+        const action = parseAction(sexpr, now, agentId);
+        if (action) {
+          // Check for termination
+          if (action.kind === "DO" && action.name === "noop") {
+            return actions;
+          }
+          actions.push(action);
+        }
+      }
+    } catch (err) {
+      console.warn(`Failed to parse line: ${line}`, err);
+    }
+  }
+  
+  return actions;
+}
+
 /* =========================
    Compile DSL → runtime spec
    ========================= */
@@ -182,7 +343,6 @@ export class ProgramCompiler {
   compile(text: string): CompiledProgram {
     const sexprs = parseSExpr(text);
     let timegrainMs = 500;
-    let llmSamplingEnabled = false;
     const capabilityDefs: { name: string; precond?: MentalCondition }[] = [];
     const initialBeliefs: string[] = [];
     const rules: DslCommitRuleSpec[] = [];
@@ -195,11 +355,6 @@ export class ProgramCompiler {
         timegrainMs = Number(
           Array.isArray(form[2]) ? form[2][0] : (form[2] ?? form[1])
         );
-      } else if (head === "LLM-SAMPLING" || head === "LLM-SAMPLING:=") {
-        const hasAssign = String(form[1]).toUpperCase() === ":=";
-        const value = hasAssign ? form[2] : form[1];
-        const valStr = String(value).toUpperCase();
-        llmSamplingEnabled = valStr === "TRUE" || valStr === "T" || valStr === "1";
       } else if (head === "CAPABILITIES" || head === "CAPABILITIES:=") {
         const hasAssign = String(form[1]).toUpperCase() === ":=";
         const body = (hasAssign ? form.slice(2) : form.slice(1)) as S[];
@@ -233,7 +388,7 @@ export class ProgramCompiler {
       }
     }
 
-    return { timegrainMs, llmSamplingEnabled, capabilityDefs, initialBeliefs, rules };
+    return { timegrainMs, capabilityDefs, initialBeliefs, rules };
   }
 
   private parseCommitRule(form: S): DslCommitRuleSpec {

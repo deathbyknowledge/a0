@@ -355,39 +355,6 @@ describe("runtime integration (workers pool)", () => {
     expect(reply.content?.factText).toBe("version 2");
   });
 
-  it("llm-sampling flag in agent program", async () => {
-    const agentId = "llm-agent";
-
-    // Create agent with LLM sampling enabled
-    const program = `
-      (llm-sampling := true)
-      (timegrain := 500)
-      (capabilities := (respond TRUE) (echo TRUE))
-    `;
-
-    const createRes = await SELF.fetch("http://e2e.local/agency/default/api/agents", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        id: agentId,
-        programSource: program,
-      }),
-    });
-
-    expect(createRes.ok).toBe(true);
-
-    // Wait for initialization
-    await wait(500);
-
-    // Verify agent was created with LLM sampling enabled
-    const agentRes = await SELF.fetch(
-      `http://e2e.local/agency/default/api/agents/${agentId}`
-    );
-    expect(agentRes.ok).toBe(true);
-    const agentData = await agentRes.json<any>();
-    // Note: We don't expose llmSamplingEnabled in the API yet, but the agent should be created
-    expect(agentData.id).toBe(agentId);
-  });
 
   it("time arithmetic in DSL actions", async () => {
     const agentId = "time-agent";
@@ -446,14 +413,12 @@ describe("runtime integration (workers pool)", () => {
     expect(doCommit.dueAt).toBeLessThanOrEqual(now + 10);
   });
 
-  it("DSL rules and LLM sampling work together", async () => {
+  it("DSL rules process messages correctly", async () => {
     const agentId = "hybrid-agent";
     const conversationId = "conv-hybrid-test";
 
-    // Create agent with both DSL rules and LLM sampling
-    // DSL rule responds with echo, LLM could add more actions (but will just echo in test)
+    // Create agent with DSL rules
     const program = `
-      (llm-sampling := false)
       (timegrain := 500)
       (capabilities := (echo TRUE))
       (commit (?who INFORM ?text) TRUE 

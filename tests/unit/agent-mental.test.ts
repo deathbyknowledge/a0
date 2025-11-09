@@ -251,9 +251,9 @@ describe('Agent.applyRules', () => {
       } : undefined 
     };
     
-    // Create a rule that always fires
+    // Create a rule that always fires (wildcard pattern)
     const ruleSpec: DslCommitRuleSpec = {
-      msgcond: true,
+      msgcond: ['?who', '?type', '?content'],
       mntlcond: { kind: 'TRUE' },
       effects: [{ agent: 'assistant', action: { kind: 'DO', name: 'respond', args: { to: 'user' } } }]
     };
@@ -375,46 +375,3 @@ describe('Agent.executeDue', () => {
   });
 });
 
-describe('Agent IF condition parsing', () => {
-  it('parses IF with TRUE condition', () => {
-    const a = new Agent('assistant', stubBus, new StubBeliefs([]) as any, new StubCommits(new Set()) as any, { get: () => undefined } as any);
-    const actions = a.parseAgent0Text('(IF TRUE (DO now noop))', 100);
-    
-    expect(actions.length).toBe(1);
-    expect(actions[0].kind).toBe('IF');
-    expect((actions[0] as any).cond.kind).toBe('TRUE');
-  });
-
-  it('parses IF with B (belief) condition', () => {
-    const a = new Agent('assistant', stubBus, new StubBeliefs([]) as any, new StubCommits(new Set()) as any, { get: () => undefined } as any);
-    const actions = a.parseAgent0Text('(IF (B "user is authenticated") (DO now respond))', 100);
-    
-    expect(actions.length).toBe(1);
-    expect(actions[0].kind).toBe('IF');
-    const cond = (actions[0] as any).cond;
-    expect(cond.kind).toBe('B');
-    expect(cond.queryText).toBe('user is authenticated');
-  });
-
-  it('parses IF with AND condition', () => {
-    const a = new Agent('assistant', stubBus, new StubBeliefs([]) as any, new StubCommits(new Set()) as any, { get: () => undefined } as any);
-    const actions = a.parseAgent0Text('(IF (AND (B "condition1") (B "condition2")) (DO now act))', 100);
-    
-    expect(actions.length).toBe(1);
-    const cond = (actions[0] as any).cond;
-    expect(cond.kind).toBe('AND');
-    expect(cond.children.length).toBe(2);
-    expect(cond.children[0].kind).toBe('B');
-    expect(cond.children[1].kind).toBe('B');
-  });
-
-  it('parses IF with NOT condition', () => {
-    const a = new Agent('assistant', stubBus, new StubBeliefs([]) as any, new StubCommits(new Set()) as any, { get: () => undefined } as any);
-    const actions = a.parseAgent0Text('(IF (NOT (B "blocked")) (DO now proceed))', 100);
-    
-    expect(actions.length).toBe(1);
-    const cond = (actions[0] as any).cond;
-    expect(cond.kind).toBe('NOT');
-    expect(cond.child.kind).toBe('B');
-  });
-});

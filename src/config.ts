@@ -11,18 +11,6 @@ export interface AgentConfig {
   programSource: string;
 }
 
-/**
- * LLM configuration for agents with llm-sampling enabled.
- * Used for agent reasoning and action generation.
- */
-export interface LLMConfig {
-  /** LLM API endpoint URL */
-  url: string;
-  /** API key for authentication */
-  apiKey: string;
-  /** Optional model name (e.g., "gpt-4", "claude-3-opus") */
-  model?: string;
-}
 
 /**
  * Oracle LLM configuration for belief operations.
@@ -56,23 +44,9 @@ export interface RuntimeConfig {
   agents?: AgentConfig[];
   
   /**
-   * LLM configuration for agents with llm-sampling enabled.
-   * Used for agent reasoning and action generation.
-   * Can provide explicit config, custom sampler, or falls back to env vars.
-   */
-  llm?: LLMConfig;
-  
-  /**
-   * Optional custom LLM sampler function for agent sampling.
-   * If provided, this will be used instead of the default HTTP-based LLM caller.
-   */
-  llmSampler?: (prompt: string) => Promise<string>;
-  
-  /**
-   * Optional separate LLM configuration for oracle operations.
+   * LLM configuration for oracle operations.
    * Used for belief entailment and contradiction checking.
-   * If not provided, falls back to `llm` config or env vars.
-   * Recommended: Use a faster/cheaper model than agent sampling (e.g., gpt-3.5-turbo).
+   * Falls back to env vars if not provided.
    */
   oracle?: OracleConfig;
 }

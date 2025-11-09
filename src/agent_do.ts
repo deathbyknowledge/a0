@@ -6,7 +6,7 @@ import { DslEngine } from "./engine";
 import { ProgramCompiler, type CompiledProgram } from "./dsl";
 import { MockOracle, LLMOracle, type LlmBeliefOracle } from "./logic";
 import { nowSec, actionKey, actionCancelKey } from "./utils";
-import type { Action, MentalCondition, RuntimeEnv } from "./types";
+import type { Action, MentalCondition, RuntimeEnv, Message } from "./types";
 import { CapabilityRegistry, type RuntimeConfig } from ".";
 import { ScopedCapabilityRegistry } from "./runtime-shared";
 import type { AgencyDO } from "./agency";
@@ -33,7 +33,7 @@ class BusProxy {
     });
     if (!r.ok) throw new Error(`drain failed: ${r.status}`);
     const json = await r.json<any>();
-    return json.messages as any[];
+    return json.messages as Message[];
   }
   async directory(): Promise<Map<string, string[]>> {
     try {
@@ -51,7 +51,6 @@ class BusProxy {
 type AgentProfile = {
   id: string;
   timegrainMs: number;
-  llmSamplingEnabled: boolean;
   allowedCaps: string[];
   capPreconds: Record<string, MentalCondition | undefined>;
   programSource: string | null;
@@ -67,7 +66,6 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
   private sql: SqlStorage;
   private oracle: LlmBeliefOracle;
   private globalCaps: CapabilityRegistry;
-  private llmSampler?: (prompt: string) => Promise<string>;
   private readonly profile: AgentProfile;
   private beliefs!: BeliefStore;
   private commitments!: CommitmentLedger;
@@ -81,13 +79,14 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
 
       // Initialize PersistedObjects (lazy-loaded, so safe to do in constructor)
       this.info = PersistedObject(this.ctx.storage.kv, { prefix: "internal_" });
-      this.profile = PersistedObject<AgentProfile>(this.ctx.storage.kv, { prefix: "profile_" });
-      
+      this.profile = PersistedObject<AgentProfile>(this.ctx.storage.kv, {
+        prefix: "profile_",
+      });
+
       // Set nested PersistedObject for capPreconds
-      this.profile.capPreconds = PersistedObject<Record<string, MentalCondition | undefined>>(
-        this.ctx.storage.kv,
-        { prefix: "capPreconds_" }
-      );
+      this.profile.capPreconds = PersistedObject<
+        Record<string, MentalCondition | undefined>
+      >(this.ctx.storage.kv, { prefix: "capPreconds_" });
 
       // Minimal schema (no messages table here)
       this.sql.exec(`
@@ -130,16 +129,24 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
 
       // Agency stub for bus
       this.bus = new BusProxy(this.env.AGENCY.getByName("default"), this.sql);
-      
+
       // If agentId exists (existing agent), initialize runtime components
       const id = this.info.agentId;
       if (id) {
-        this.agent.llmSamplingEnabled = this.profile.llmSamplingEnabled;
-        const caps = new ScopedCapabilityRegistry(this.globalCaps, this.profile);
-        this.agent = new Agent(id, this.bus, this.beliefs, this.commitments, caps);
+        const caps = new ScopedCapabilityRegistry(
+          this.globalCaps,
+          this.profile
+        );
         this.beliefs = new BeliefStore(this.oracle, id, this.sql);
         this.commitments = new CommitmentLedger(this.sql, id);
-        
+        this.agent = new Agent(
+          id,
+          this.bus,
+          this.beliefs,
+          this.commitments,
+          caps
+        );
+
         this.loadPersistedProgram();
       }
     } catch (err) {
@@ -159,59 +166,6 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
           LLM_KEY: config.oracle.apiKey,
           LLM_MODEL: config.oracle.model,
         });
-      else if (config.llm)
-        this.oracle = new LLMOracle({
-          LLM_URL: config.llm.url,
-          LLM_KEY: config.llm.apiKey,
-          LLM_MODEL: config.llm.model,
-        });
-
-      if (config.llmSampler) this.llmSampler = config.llmSampler;
-      else if (config.llm) {
-        this.llmSampler = async (prompt) => {
-          const r = await fetch(config.llm!.url, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              authorization: `Bearer ${config.llm!.apiKey}`,
-            },
-            body: JSON.stringify({
-              model: config.llm!.model ?? "openai/gpt-oss-20b",
-              messages: [{ role: "user", content: prompt }],
-              temperature: 0.3,
-            }),
-          });
-          const j = await r.json<any>();
-          return (
-            j.output?.trim?.() ??
-            j.choices?.[0]?.message?.content?.trim?.() ??
-            j.choices?.[0]?.text?.trim?.() ??
-            ""
-          );
-        };
-      } else if (this.env.LLM_URL && this.env.LLM_KEY) {
-        this.llmSampler = async (prompt) => {
-          const r = await fetch(this.env.LLM_URL, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              authorization: `Bearer ${this.env.LLM_KEY}`,
-            },
-            body: JSON.stringify({
-              model: this.env.LLM_MODEL ?? "openai/gpt-oss-20b",
-              messages: [{ role: "user", content: prompt }],
-              temperature: 0.3,
-            }),
-          });
-          const j = await r.json<any>();
-          return (
-            j.output?.trim?.() ??
-            j.choices?.[0]?.message?.content?.trim?.() ??
-            j.choices?.[0]?.text?.trim?.() ??
-            ""
-          );
-        };
-      }
     } catch (err) {
       console.error(
         `[AgentDO.initializeFromConfig] Error initializing config:`,
@@ -223,7 +177,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
 
   private loadPersistedProgram() {
     if (!this.profile.programSource || !this.info.agentId) return;
-    
+
     try {
       const pc = new ProgramCompiler(this.info.agentId);
       const spec = pc.compile(this.profile.programSource);
@@ -244,8 +198,6 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
     try {
       // Update profile
       this.profile.timegrainMs = spec.timegrainMs ?? this.profile.timegrainMs;
-      this.profile.llmSamplingEnabled = spec.llmSamplingEnabled;
-      this.agent.llmSamplingEnabled = spec.llmSamplingEnabled;
       if (programSource !== undefined)
         this.profile.programSource = programSource;
 
@@ -269,23 +221,22 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
 
       // Mutation-safe: reassign to trigger PersistedObject persistence
       this.profile.allowedCaps = Array.from(needed);
-      
+
       // Recreate capPreconds as a fresh nested PersistedObject
-      const newCapPreconds = PersistedObject<Record<string, MentalCondition | undefined>>(
-        this.ctx.storage.kv,
-        { prefix: "capPreconds_" }
-      );
-      
+      const newCapPreconds = PersistedObject<
+        Record<string, MentalCondition | undefined>
+      >(this.ctx.storage.kv, { prefix: "capPreconds_" });
+
       // Clear old keys if any exist
       for (const key of Object.keys(newCapPreconds)) {
         delete newCapPreconds[key];
       }
-      
+
       // Set new preconditions
       for (const d of spec.capabilityDefs) {
         if (d.precond) newCapPreconds[d.name] = d.precond;
       }
-      
+
       // Assign the new PersistedObject
       this.profile.capPreconds = newCapPreconds;
 
@@ -348,36 +299,31 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
     try {
       console.log("[AgentDO.tick] Ticking agent", this.profile.id, nowSec());
       const now = nowSec();
-      // Directory for LLM prompt
-      const dir = await this.bus.directory();
-      if (!dir.size) dir.set(this.profile.id, [...this.profile.allowedCaps]);
 
-      // Drain inbox from Agency
+      // 1. Drain inbox from Agency
       const inbox = await this.bus.drain(this.profile.id, 512);
 
-      // Assimilate → rules → optional sampling
-      await this.agent.assimilateInbox(inbox as any);
-      await this.agent.applyProgram(inbox as any, now);
-      if (
-        inbox.length > 0 &&
-        this.agent.llmSamplingEnabled &&
-        this.llmSampler
-      ) {
-        await this.agent.sampleLLM({
-          now,
-          timegrainSec: Math.ceil(this.profile.timegrainMs / 1000),
-          inbox: inbox as any,
-          agentsDirectory: dir,
-          conversationId: (inbox as any[])[inbox.length - 1]?.conversationId,
-          llmCaller: this.llmSampler!,
-        });
-      }
+      // 2. Assimilate messages into beliefs
+      await this.agent.assimilateInbox(inbox);
+      //    - INFORM messages -> add beliefs
+      //    - UNREQUEST messages -> cancel commitments
 
-      // Execute due (with inner sampling loop as today)
-      await this.executeDueWithSampling(now, dir);
+      // 3. Apply DSL program rules
+      await this.agent.applyProgram(inbox, now);
+      //    - Match messages against rule patterns
+      //    - Evaluate mental conditions
+      //    - Create commitments for effects
+
+      // 4. Execute due commitments
+      await this.agent.executeDue(now);
+      //    - Find commitments where dueAt <= now
+      //    - Check capability preconditions
+      //    - Execute capabilities
+      //    - Update commitment status
 
       // Update last tick time for scheduling
       this.info.lastTickAt = now;
+      // 5. Schedule next tick
       await this.scheduleNextAlarm();
     } catch (err) {
       console.error(
@@ -385,48 +331,6 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
         err
       );
       throw err;
-    }
-  }
-
-  private async executeDueWithSampling(
-    now: number,
-    dir: Map<string, string[]>
-  ) {
-    const MAX_ITER = 10;
-    let it = 0;
-    while (it < MAX_ITER) {
-      const due = this.commitments.due(now);
-      if (due.length === 0) break;
-      for (const c of due)
-        this.commitments.updateStatus(c.id, "executing" as any, now);
-
-      let hadDo = false;
-      for (const c of due) {
-        let ok = true;
-        try {
-          hadDo ||= c.payload.kind === "DO";
-          await this.agent.execAction(c as any, now);
-        } catch (err) {
-          console.error(
-            `[AgentDO.executeDueWithSampling] Error executing commitment ${c.id}:`,
-            err
-          );
-          ok = false;
-        }
-        this.commitments.updateStatus(c.id, ok ? "executed" : "failed", now);
-      }
-
-      if (hadDo && this.agent.llmSamplingEnabled && this.llmSampler) {
-        await this.agent.sampleLLM({
-          now,
-          timegrainSec: Math.ceil(this.profile.timegrainMs / 1000),
-          inbox: [],
-          agentsDirectory: dir,
-          conversationId: due[0]?.conversationId,
-          llmCaller: this.llmSampler!,
-        });
-        it++;
-      } else break;
     }
   }
 
@@ -446,7 +350,9 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
     try {
       // Agent should be initialized in constructor or /internal/init
       if (!this.agent) {
-        console.error(`[AgentDO.alarm] Agent not initialized for ${this.info.agentId}`);
+        console.error(
+          `[AgentDO.alarm] Agent not initialized for ${this.info.agentId}`
+        );
         return;
       }
       await this.tick();
@@ -466,28 +372,35 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
     if (url.pathname === "/internal/init" && req.method === "POST") {
       try {
         const { id, programSource } = await req.json<any>();
-        
+
         // Set agent ID (will persist via PersistedObject)
         this.info.agentId = id;
-        
+
         // Initialize profile defaults if new agent
         if (!this.profile.id) {
           this.profile.id = id;
           this.profile.timegrainMs = 500;
-          this.profile.llmSamplingEnabled = false;
           this.profile.programSource = null;
           this.profile.allowedCaps = [];
         }
-        
+
         // Initialize runtime components if not already done in constructor
         if (!this.agent) {
-          const caps = new ScopedCapabilityRegistry(this.globalCaps, this.profile);
+          const caps = new ScopedCapabilityRegistry(
+            this.globalCaps,
+            this.profile
+          );
           this.beliefs = new BeliefStore(this.oracle, id, this.sql);
           this.commitments = new CommitmentLedger(this.sql, id);
-          this.agent = new Agent(id, this.bus, this.beliefs, this.commitments, caps);
-          this.agent.llmSamplingEnabled = this.profile.llmSamplingEnabled;
+          this.agent = new Agent(
+            id,
+            this.bus,
+            this.beliefs,
+            this.commitments,
+            caps
+          );
         }
-        
+
         // Apply program if provided (mandatory for new agents)
         if (programSource) {
           const pc = new ProgramCompiler(id);
@@ -497,7 +410,7 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
           // Try loading persisted program
           this.loadPersistedProgram();
         }
-        
+
         await this.scheduleNextAlarm();
         return Response.json({ ok: true });
       } catch (err) {
@@ -511,10 +424,12 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
 
     const agentId = this.info.agentId;
     console.log(`[AgentDO.fetch] Agent ID: ${agentId}`);
-    
+
     // Agent should be initialized in constructor (existing) or /internal/init (new)
     if (!this.agent) {
-      return new Response("Agent not initialized - call /internal/init first", { status: 500 });
+      return new Response("Agent not initialized - call /internal/init first", {
+        status: 500,
+      });
     }
     if (url.pathname === "/internal/wake" && req.method === "POST") {
       try {
@@ -648,10 +563,14 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
     }
     // Commitments with optional status filter
     // Supports both /commitments?status=X and /commitments/:status
-    const commitmentsMatch = url.pathname.match(/^\/commitments(?:\/([^/]+))?$/);
+    const commitmentsMatch = url.pathname.match(
+      /^\/commitments(?:\/([^/]+))?$/
+    );
     if (commitmentsMatch && req.method === "GET") {
       try {
-        const statusFromPath = commitmentsMatch[1] ? decodeURIComponent(commitmentsMatch[1]) : null;
+        const statusFromPath = commitmentsMatch[1]
+          ? decodeURIComponent(commitmentsMatch[1])
+          : null;
         const statusFromQuery = url.searchParams.get("status");
         const status = statusFromPath || statusFromQuery;
         let xs = this.commitments.all();
