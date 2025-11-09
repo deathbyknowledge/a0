@@ -2,6 +2,8 @@ import { createRuntime } from "../../../src/index";
 import { env } from "cloudflare:workers";
 import { parseAgent0Text } from "../../../src/dsl";
 import { actionKey, actionCancelKey } from "../../../src/utils";
+import type { Message } from "../../../src/types";
+import type { Agent as AgentType } from "../../../src/agent";
 import mcp from "./mcp.a0";
 import user from "./user.a0";
 
@@ -76,10 +78,10 @@ AGENTS & PUBLIC CAPABILITIES DIRECTORY (discovery only):
 === Begin your AGENT-0 actions now ===
 `;
 
-function buildPrompt(agent: any, opts: {
+function buildPrompt(agent: AgentType, opts: {
   now: number;
   timegrainSec: number;
-  inbox: any[];
+  inbox: Message[];
   agentsDirectory: Map<string, string[]>;
 }): string {
   const { now, timegrainSec, inbox, agentsDirectory } = opts;
@@ -87,13 +89,13 @@ function buildPrompt(agent: any, opts: {
   // Format beliefs
   const beliefs = agent.beliefs.allCurrent();
   const beliefsTxt = beliefs.length > 0
-    ? beliefs.map((b: any) => `- ${b.text}${b.aboutTime ? ` @t=${b.aboutTime}` : ""}`).join("\n")
+    ? beliefs.map(b => `- ${b.text}${b.aboutTime ? ` @t=${b.aboutTime}` : ""}`).join("\n")
     : "(none)";
   
   // Format commitments
   const commitments = agent.commitments.pending();
   const commitmentsTxt = commitments.length > 0
-    ? commitments.map((c: any) => {
+    ? commitments.map(c => {
         const action = JSON.stringify(c.payload);
         return `- due=${c.dueAt} :: ${action}`;
       }).join("\n")
@@ -102,7 +104,7 @@ function buildPrompt(agent: any, opts: {
   // Format capabilities (private actions)
   const caps = agent.caps.allowed();
   const capsTxt = caps.length > 0
-    ? caps.map((name: string) => {
+    ? caps.map(name => {
         const cap = agent.caps.get(name);
         const precond = cap?.precond ? ` IF ${JSON.stringify(cap.precond)}` : "";
         return `- (DO t ${name}(...))${precond}`;
@@ -117,9 +119,9 @@ function buildPrompt(agent: any, opts: {
   
   // Format incoming messages
   const inboxTxt = inbox.length > 0
-    ? inbox.map((m: any) => {
+    ? inbox.map(m => {
         const content = m.type === "INFORM" 
-          ? m.content.factText 
+          ? (m.content as { factText?: string }).factText 
           : JSON.stringify(m.content);
         return `- (${m.src} ${m.type} ${content})`;
       }).join("\n")
@@ -225,13 +227,13 @@ const { handler, Agency, Agent } = createRuntime({
     },
     {
       name: "llmSample",
-      exec: async (agent, args) => {
-        const now = Math.floor(Date.now() / 1000);
+      exec: async (agent, args, context) => {
+        const now = context?.now ?? Math.floor(Date.now() / 1000);
         const timegrainSec = 1; // 1 second
-        const conversationId = (agent as any).currentConversationId ?? "default";
+        const conversationId = context?.conversationId ?? "default";
         
-        // Get inbox and directory from bus
-        const inbox: any[] = [];
+        // Get inbox from tick context (messages before assimilation)
+        const inbox = context?.inbox ?? [];
         const agentsDirectory = new Map<string, string[]>();
         agentsDirectory.set(agent.id, agent.caps.allowed());
         
@@ -254,7 +256,10 @@ const { handler, Agency, Agent } = createRuntime({
               temperature: 0.3,
             }),
           });
-          const j = await r.json<any>();
+          const j = await r.json() as {
+            output?: string;
+            choices?: Array<{ message?: { content?: string }; text?: string }>;
+          };
           rawOutput = (
             j.output?.trim?.() ??
             j.choices?.[0]?.message?.content?.trim?.() ??
@@ -289,7 +294,7 @@ const { handler, Agency, Agent } = createRuntime({
           }
           
           // Create commitment
-          const dueAt = typeof (action as any).t === "number" ? (action as any).t : now;
+          const dueAt = action.t ?? now;
           const commitment = {
             id: crypto.randomUUID(),
             toAgentId: agent.id,

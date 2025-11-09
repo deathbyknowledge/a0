@@ -1,4 +1,4 @@
-import type { Capability } from "./";
+import type { Capability } from "./capabilities";
 
 /**
  * Initial agent configuration for bootstrapping.

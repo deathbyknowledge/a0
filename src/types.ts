@@ -121,3 +121,10 @@ export type RuntimeEnv = Env & {
   AGENCY: DurableObjectNamespace<AgencyDO>;
   AGENTS: DurableObjectNamespace<AgentDO>;
 }
+
+export interface AgentProfile {
+  timegrainMs: number;
+  allowedCaps: string[];
+  capPreconds: Record<string, MentalCondition | undefined>;
+  programSource: string | null;
+}

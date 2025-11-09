@@ -8,9 +8,9 @@ import type {
   UnrequestContent,
 } from "./types";
 import { actionKey, actionCancelKey } from "./utils";
-import type { DslEngine} from "./engine";
+import type { DslEngine } from "./engine";
 import type { BeliefStore, CommitmentLedger } from "./stores";
-import type { ScopedCapabilityRegistry } from "./runtime-shared";
+import type { ScopedCapabilityRegistry, TickContext } from "./capabilities";
 
 /**
  * Error thrown when a capability precondition is not met at execution time.
@@ -22,7 +22,7 @@ export class PreconditionFailedError extends Error {
     public readonly result: Truth
   ) {
     super(`Precondition failed for capability '${capabilityName}': ${result}`);
-    this.name = 'PreconditionFailedError';
+    this.name = "PreconditionFailedError";
   }
 }
 
@@ -37,12 +37,13 @@ export class Agent {
     public readonly caps: ScopedCapabilityRegistry
   ) {}
 
-
   async assimilateInbox(inbox: Message[]): Promise<void> {
     for (const m of inbox) {
       if (m.type === "INFORM") await this.beliefs.addGullibleFromInform(m);
       if (m.type === "UNREQUEST") {
-        const cancelKey = actionCancelKey((m.content as UnrequestContent).action);
+        const cancelKey = actionCancelKey(
+          (m.content as UnrequestContent).action
+        );
         this.commitments.cancelByCancelKey(cancelKey);
       }
     }
@@ -85,12 +86,12 @@ export class Agent {
     }
   }
 
-  async executeDue(now: number): Promise<void> {
+  async executeDue(now: number, context?: TickContext): Promise<void> {
     const due = this.commitments.due(now);
     for (const c of due) {
       let ok = true;
       try {
-        await this.execAction(c, now);
+        await this.execAction(c, now, context);
       } catch {
         ok = false;
       }
@@ -136,7 +137,11 @@ export class Agent {
     }
   }
 
-  async execAction(c: Commitment, now: number): Promise<void> {
+  async execAction(
+    c: Commitment,
+    now: number,
+    context?: TickContext
+  ): Promise<void> {
     const a = c.payload;
     // Get conversation from the commitment, fallback to default
     const conversationId = c.conversationId ?? "default";
@@ -175,12 +180,15 @@ export class Agent {
       case "DO": {
         const cap = this.caps.get(a.name);
         if (!cap) throw new Error(`unknown capability: ${a.name}`);
-        console.log(`[Agent.execAction] Agent ${this.id} executing capability:`, {
-          capability: a.name,
-          args: a.args,
-          commitmentId: c.id,
-          conversationId
-        });
+        console.log(
+          `[Agent.execAction] Agent ${this.id} executing capability:`,
+          {
+            capability: a.name,
+            args: a.args,
+            commitmentId: c.id,
+            conversationId,
+          }
+        );
         if (cap.precond) {
           const v = await this.evalMental(cap.precond);
           if (v !== "T") {
@@ -191,9 +199,13 @@ export class Agent {
         // Temporarily set conversationId for legacy capabilities
         this.currentConversationId = conversationId;
         try {
-          console.log(`[Agent.execAction] Calling capability exec for ${a.name}`);
-          await cap.exec(this, a.args);
-          console.log(`[Agent.execAction] Capability exec completed for ${a.name}`);
+          console.log(
+            `[Agent.execAction] Calling capability exec for ${a.name}`
+          );
+          await cap.exec(this, a.args, context);
+          console.log(
+            `[Agent.execAction] Capability exec completed for ${a.name}`
+          );
         } finally {
           this.currentConversationId = undefined;
         }
@@ -207,8 +219,8 @@ export class Agent {
             payload: a.action,
             actionKey: actionKey(a.action),
             actionCancelKey: actionCancelKey(a.action),
-          }
-          await this.execAction(inner, now);
+          };
+          await this.execAction(inner, now, context);
         }
         return; // 'U' or 'F' → no-op
       }

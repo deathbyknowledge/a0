@@ -35,32 +35,6 @@ export {
 import { AgencyDO } from "./agency";
 import { AgentDO } from "./agent_do";
 
-/* =========================
- * Capabilities Registry
- * ========================= */
-
-export type ExecFn = (agent: Agent, args?: any) => Promise<void>;
-
-export interface Capability {
-  name: string;
-  precond?: MentalCondition;
-  exec: ExecFn;
-  meta?: Record<string, any>;
-}
-
-export class CapabilityRegistry {
-  private caps = new Map<string, Capability>();
-  register(cap: Capability) {
-    this.caps.set(cap.name, cap);
-  }
-  get(name: string): Capability | undefined {
-    return this.caps.get(name);
-  }
-  all(): Capability[] {
-    return [...this.caps.values()];
-  }
-}
-
 /**
  * Create an Agent-0 runtime with the given configuration.
  * Returns Worker exports (default handler + AgencyDO + AgentDO classes) ready for deployment.

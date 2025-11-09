@@ -7,8 +7,12 @@ import { ProgramCompiler, type CompiledProgram } from "./dsl";
 import { MockOracle, LLMOracle, type LlmBeliefOracle } from "./logic";
 import { nowSec, actionKey, actionCancelKey } from "./utils";
 import type { Action, MentalCondition, RuntimeEnv, Message } from "./types";
-import { CapabilityRegistry, type RuntimeConfig } from ".";
-import { ScopedCapabilityRegistry } from "./runtime-shared";
+import type { RuntimeConfig } from "./config";
+import {
+  ScopedCapabilityRegistry,
+  CapabilityRegistry,
+  type TickContext,
+} from "./capabilities";
 import type { AgencyDO } from "./agency";
 import { PersistedObject } from "./state";
 
@@ -315,10 +319,13 @@ export class AgentDO extends DurableObject<RuntimeEnv> {
       //    - Create commitments for effects
 
       // 4. Execute due commitments
-      await this.agent.executeDue(now);
+      const conversationId =
+        inbox.length > 0 ? inbox[0].conversationId : undefined;
+      const tickContext: TickContext = { inbox, now, conversationId };
+      await this.agent.executeDue(now, tickContext);
       //    - Find commitments where dueAt <= now
       //    - Check capability preconditions
-      //    - Execute capabilities
+      //    - Execute capabilities (with tick context)
       //    - Update commitment status
 
       // Update last tick time for scheduling
